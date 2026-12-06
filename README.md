@@ -60,19 +60,32 @@ The default runtime preset is `trusted-real-browser`: the browser keeps its real
 It also reports the loaded runtime fingerprint summary from the extension when a fingerprint profile is generated.
 The `BRS_*` environment prefix is kept as the stable Browser Runtime Service config surface.
 
-## Continuous browsing
+## Continuous browsing & multi-agent lifecycle
 
-Use a continuous browse lease for multi-step exploration on one site. This keeps one real Chrome Tab Group and reuses the same tab across searches, detail pages, and evidence captures.
+Each concurrent agent gets one sticky Chrome Tab Group and reuses one primary tab across searches, UI actions, detail pages, and evidence captures. Set a distinct `BRS_AGENT_ID` (or pass `--agent <id>`) per concurrent worker so parallel agents stay isolated in their own groups and never overwrite each other's tab:
 
 ```bash
-./cli/brs.js browse-start https://www.mafengwo.cn/ --agent codex --task mafengwo-research
-./cli/brs.js browse-nav <leaseId> <tabId> 'https://www.mafengwo.cn/search/q.php?q=武汉%20攻略'
-./cli/brs.js browse-html <leaseId> <tabId>
-./cli/brs.js browse-screenshot <leaseId> <tabId> --full-page
-./cli/brs.js browse-end <leaseId>
+export BRS_AGENT_ID="mafengwo-worker"
+./cli/brs.js browse-start https://www.mafengwo.cn/ --task mafengwo-research
+./cli/brs.js browse-nav 'https://www.mafengwo.cn/search/q.php?q=武汉%20攻略'
+./cli/brs.js browse-html
+./cli/brs.js browse-screenshot --full-page
+./cli/brs.js browse-end
 ```
 
-`brs fetch` remains the one-shot path for smoke checks and single-page evidence. When a workflow already owns a lease and tab, it can reuse them without creating a new group:
+Wrap multi-step scripts with `brs run` to guarantee tab and group closure even if the script exits early or fails:
+
+```bash
+./cli/brs.js run --agent mafengwo-worker --url https://www.mafengwo.cn/ -- python3 workflow.py
+```
+
+Key lifecycle guarantees:
+
+- **Parallel multi-agent execution**: navigation, page waits, DOM reads, and humanize warmups run in background tabs without stealing focus; short foreground UI/screenshot bursts are serialized safely in the extension so parallel agents do not collide or stall on `document_idle`.
+- **Sticky group & single-tab reuse**: repeated `browse-start`, `acquire`, `open`, `fetch`, `extract`, or `probe-session` calls for an active `agentId` reuse that agent's existing Tab Group and primary tab unless `--new-tab` or `--new-group` / `--isolated` is passed.
+- **Popup containment & automatic cleanup**: child tabs opened via `target="_blank"` / `window.open` are automatically placed into the parent lease's Tab Group, capped (`BRS_MAX_TABS_PER_LEASE=2`), and closed on `browse-end` / `release`. Idle (`BRS_LEASE_IDLE_TTL_MS=180000`) and expired (`BRS_LEASE_TTL_MS=1800000`) leases are automatically reaped by the broker.
+
+`brs fetch` remains the one-shot path for smoke checks and single-page evidence. When a workflow already owns a lease and tab, it reuses them without creating a new group:
 
 ```bash
 ./cli/brs.js fetch https://example.com --lease-id <leaseId> --tab-id <tabId> --screenshot

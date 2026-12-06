@@ -28,9 +28,11 @@ Endpoints:
 - The browser runtime is long-running and compose-managed.
 - Before starting work, run `./cli/brs.js status`; `extensionConnected: true` means the Chrome companion extension is ready.
 - If `extensionConnected` stays false, restart with `docker compose up --build -d`.
-- Agents must use broker leases; one lease maps to one real Chrome Tab Group.
-- For continuous work on the same site/task, keep one lease and one tab: start with `browse-start`, then use `browse-nav`, `browse-html`, `browse-screenshot`, and `browse-end`. Repeated one-shot `fetch` calls create extra leases/tab groups and should be reserved for smoke checks or isolated single-page evidence.
-- Broker persists state/artifacts and owns task-level pacing; the extension executes Chrome-native browser operations, including scripted humanized mouse/scroll/pause actions.
+- **Multi-agent parallel isolation**: every concurrent agent MUST pass its own unique `--agent <agent-id>` (or export `BRS_AGENT_ID=<agent-id>`; the CLI also auto-detects `CODEX_THREAD_ID`, `CLAUDE_SESSION_ID`, `OPENCLAW_SESSION_ID`, `PASEO_AGENT_ID`, `TMUX_PANE`, or `TERM_SESSION_ID`). Never hardcode `--agent demo-agent` across concurrent workers.
+- **Sticky 1-group + 1-tab reuse**: each `agentId` is pinned to **one real Chrome Tab Group** and **one primary tab** by default. Repeated `browse-start`, `acquire`, `open`, `fetch`, `extract`, or `probe-session` calls for the same `agentId` automatically reuse that agent's active Tab Group and primary tab instead of spawning extra groups or tabs. Pass `--new-tab` or `--new-group` / `--isolated` only when an extra tab or isolated lease is explicitly required.
+- **Mandatory task-end tab cleanup**: ALWAYS close your tab and release your lease as soon as the task ends (including on error/abort) via `./cli/brs.js browse-end --agent <agent-id>` (or wrap scripts with `./cli/brs.js run --agent <agent-id> --url <entry-url> -- python3 task.py`). As a fail-safe, the broker also sweeps idle (`BRS_LEASE_IDLE_TTL_MS`, default 3m; 15m for `human-handoff`) and expired (`BRS_LEASE_TTL_MS`, default 30m) leases and closes all tabs in their Chrome Tab Group.
+- Site-spawned popups (`target="_blank"` / `window.open`) are automatically grouped into the parent lease's Chrome Tab Group, tracked in SQLite, capped (`BRS_MAX_TABS_PER_LEASE=2`), and closed when the lease ends.
+- Broker persists state/artifacts and owns task-level pacing; the extension executes Chrome-native browser operations with per-tab serialization and short foreground bursts so concurrent agents can navigate, wait, and capture HTML in parallel without stealing focus mid-click or timing out on `document_idle`.
 - Default browser identity mode is `trusted-real-browser`: persistent profile, noVNC, tab groups, artifacts, UI primitives, pacing, and no page-level UA/header/WebGL/canvas/audio spoofing or startup-level timezone/AutomationControlled overrides.
 - `./cli/brs.js status` should show `extensionConnected: true`, `stealth.mode: trusted-real-browser`, `stealth.enabled: false`, and `platformPacing`.
 - Use `BRS_STEALTH_MODE=legacy-js` only as an explicit compatibility experiment; it enables the older extension-level UA/UA-CH headers, main-world stealth evasions, locale/timezone CDP overrides, and canvas/audio/WebGL patching.
@@ -51,20 +53,25 @@ This rule applies to every target site, not only LinkedIn.
 
 ## Quick Commands
 
-From the project root:
+From the project root (set a unique `BRS_AGENT_ID` per agent or pass `--agent <my-agent>`):
 
 ```bash
+export BRS_AGENT_ID="researcher-1"
 ./cli/brs.js status
-./cli/brs.js fetch https://example.com --agent demo-agent --task smoke --screenshot --humanize enhanced
-./cli/brs.js browse-start https://example.com --agent demo-agent --task research
-./cli/brs.js browse-nav <leaseId> <tabId> https://example.com/page-2 --screenshot
-./cli/brs.js browse-html <leaseId> <tabId>
-./cli/brs.js browse-end <leaseId>
+./cli/brs.js browse-start https://example.com --task research
+./cli/brs.js ui click --target-text "More information"
+./cli/brs.js browse-html
+./cli/brs.js browse-screenshot --full-page
+./cli/brs.js browse-nav https://example.com/page-2 --screenshot
+./cli/brs.js extract example.extract.js
+./cli/brs.js browse-end
+
+# Or wrap an entire script so tabs/groups are guaranteed to close on exit or error:
+./cli/brs.js run --agent researcher-1 --url https://example.com -- python3 my_task.py
+
+# One-shot helpers (auto-reuse active session if one exists for BRS_AGENT_ID, otherwise open & auto-close):
 ./cli/brs.js probe-session linkedin --humanize off --cooldown false
-./cli/brs.js extract example.extract.js https://example.com --agent demo-agent --task extractor-smoke --screenshot --save-html
-./cli/brs.js acquire --agentId demo-agent --taskId research --domain example.com
-./cli/brs.js open <leaseId> https://example.com
-./cli/brs.js release <leaseId>
+./cli/brs.js fetch https://example.com --task smoke --screenshot --humanize enhanced
 ```
 
 ## Built-in Extractors

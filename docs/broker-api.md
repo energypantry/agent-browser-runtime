@@ -12,11 +12,23 @@ Returns broker liveness, CDP endpoint, and `extensionConnected`.
 
 Returns runtime endpoints, extension connectivity, active leases, owned tabs, humanization defaults, platform pacing policy, browser identity mode, selected browser runtime binary, sanitized extension-loaded runtime config, and optional TLS gateway health/stats. `stealth.tlsGateway.active` is true only when a TLS gateway proxy is enabled, configured, and not overridden by `BROWSER_PROXY_SERVER`.
 
-## Leases
+## Leases & Agent Sessions
+
+### `GET /agents/:agentId/session`
+
+Return the active lease, primary open tab, and open tab list for `agentId` (reconciling against Chrome tabs first).
+
+### `DELETE /agents/:agentId/session?closeTabs=true`
+
+Close all tabs and release all active leases owned by `agentId`.
+
+### `POST /leases/cleanup`
+
+Sweep expired/idle leases, or explicitly release active leases by `agentId` or `all=true` (supports `dryRun=true`).
 
 ### `POST /leases`
 
-Create a lease. MVP mode is `shared-context-tab-group`; each lease maps to one real Chrome Tab Group once the first tab is opened.
+Create or reuse a lease. MVP mode is `shared-context-tab-group`; each named `agentId` maps to one sticky Chrome Tab Group and reuses its active lease unless `newLease=true` / `isolated=true`.
 
 ```json
 {

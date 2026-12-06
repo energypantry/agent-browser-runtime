@@ -8,9 +8,66 @@ const CDP_VERSION = '1.3';
 const KEEPALIVE_INTERVAL_MS = 20000;
 const attachedTabs = new Set();
 const lastMousePointByTab = new Map();
+const tabLocks = new Map();
+const recentChildTabsByOpener = new Map();
+const internalAnchorCreatingWindows = new Set();
+let foregroundQueue = Promise.resolve();
 let socket = null;
 let reconnectTimer = null;
 let keepaliveTimer = null;
+
+function withTabLock(tabId, fn) {
+  const key = Number(tabId);
+  if (!Number.isFinite(key)) return fn();
+  const prev = tabLocks.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tracked = run.finally(() => {
+    if (tabLocks.get(key) === tracked) tabLocks.delete(key);
+  });
+  tabLocks.set(key, tracked);
+  return run;
+}
+
+function withForegroundTab(tabId, fn, { forceActive = false } = {}) {
+  const targetTabId = Number(tabId);
+  const run = foregroundQueue.catch(() => {}).then(async () => {
+    if (Number.isFinite(targetTabId)) {
+      const current = await chrome.tabs.get(targetTabId).catch(() => null);
+      const switched = Boolean(current && (!current.active || forceActive));
+      if (switched) {
+        await chrome.tabs.update(targetTabId, { active: true }).catch(() => {});
+      }
+      await sendCdp(targetTabId, 'Page.bringToFront', {}).catch(() => {});
+      if (switched) {
+        await sendCdp(targetTabId, 'Runtime.evaluate', {
+          expression: `new Promise((resolve) => {
+            const start = Date.now();
+            const check = () => {
+              if ((window.innerWidth > 0 && document.visibilityState === 'visible') || Date.now() - start > 180) {
+                if (typeof requestAnimationFrame === 'function') {
+                  let done = false;
+                  const finish = () => { if (!done) { done = true; resolve(true); } };
+                  requestAnimationFrame(finish);
+                  setTimeout(finish, 50);
+                } else {
+                  resolve(true);
+                }
+                return;
+              }
+              setTimeout(check, 20);
+            };
+            check();
+          })`,
+          awaitPromise: true,
+          returnByValue: true,
+        }).catch(() => {});
+      }
+    }
+    return fn();
+  });
+  foregroundQueue = run.catch(() => {});
+  return run;
+}
 
 function log(...args) { console.log('[BRS]', ...args); }
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
@@ -74,24 +131,26 @@ async function dispatch(method, params) {
     case 'runtime.config': return runtimeConfig();
     case 'tabs.create': return tabsCreate(params);
     case 'tabs.close': return tabsClose(params);
-    case 'tabs.navigate': return tabsNavigate(params);
+    case 'tabs.closeBatch': return tabsCloseBatch(params);
+    case 'group.closeTabs': return groupCloseTabs(params);
+    case 'tabs.navigate': return withTabLock(params.tabId, () => tabsNavigate(params));
     case 'tabs.get': return tabsGet(params);
     case 'tabs.list': return tabsList(params);
     case 'group.update': return groupUpdate(params);
     case 'cdp.execute': return cdpExecute(params);
-    case 'page.html': return pageHtml(params);
-    case 'screenshot.capture': return screenshotCapture(params);
-    case 'session.probe': return sessionProbe(params);
-    case 'humanize.warmup': return humanizeWarmup(params);
-    case 'humanize.scroll': return humanizeScroll(params);
+    case 'page.html': return withTabLock(params.tabId, () => pageHtml(params));
+    case 'screenshot.capture': return withTabLock(params.tabId, () => screenshotCapture(params));
+    case 'session.probe': return withTabLock(params.tabId, () => sessionProbe(params));
+    case 'humanize.warmup': return withTabLock(params.tabId, () => humanizeWarmup(params));
+    case 'humanize.scroll': return withTabLock(params.tabId, () => humanizeScroll(params));
     case 'humanize.pause': return humanizePause(params);
-    case 'ui.move': return uiMove(params);
-    case 'ui.click': return uiClick(params);
-    case 'ui.type': return uiType(params);
-    case 'ui.press': return uiPress(params);
-    case 'ui.scroll': return uiScroll(params);
+    case 'ui.move': return withTabLock(params.tabId, () => uiMove(params));
+    case 'ui.click': return withTabLock(params.tabId, () => uiClick(params));
+    case 'ui.type': return withTabLock(params.tabId, () => uiType(params));
+    case 'ui.press': return withTabLock(params.tabId, () => uiPress(params));
+    case 'ui.scroll': return withTabLock(params.tabId, () => uiScroll(params));
     case 'ui.waitFor': return uiWaitFor(params);
-    case 'ui.uploadFile': return uiUploadFile(params);
+    case 'ui.uploadFile': return withTabLock(params.tabId, () => uiUploadFile(params));
     default: throw new Error(`Unsupported method: ${method}`);
   }
 }
@@ -133,22 +192,101 @@ function isMissingGroupError(error) {
   return message.includes('No group with id') || message.includes('Invalid group id');
 }
 
+async function ensureAnchorBeforeClosing(closingIds) {
+  const removeSet = new Set(closingIds.map(Number).filter(Number.isFinite));
+  if (!removeSet.size) return;
+  const allTabs = await chrome.tabs.query({}).catch(() => []);
+  if (!allTabs.length) return;
+  const byWindow = new Map();
+  for (const tab of allTabs) {
+    const list = byWindow.get(tab.windowId) || [];
+    list.push(tab);
+    byWindow.set(tab.windowId, list);
+  }
+  for (const [windowId, windowTabs] of byWindow.entries()) {
+    const remaining = windowTabs.filter((tab) => !removeSet.has(Number(tab.id)));
+    if (remaining.length === 0 && !internalAnchorCreatingWindows.has(windowId)) {
+      internalAnchorCreatingWindows.add(windowId);
+      try {
+        await chrome.tabs.create({ windowId, url: 'about:blank', active: false }).catch(() => {});
+      } finally {
+        internalAnchorCreatingWindows.delete(windowId);
+      }
+    }
+  }
+}
+
 async function tabsClose(params) {
   const tabId = Number(params.tabId);
+  await ensureAnchorBeforeClosing([tabId]);
   await detachDebugger(tabId).catch(() => {});
-  await chrome.tabs.remove(tabId);
+  lastMousePointByTab.delete(tabId);
+  await chrome.tabs.remove(tabId).catch((error) => {
+    if (!isMissingTabError(error)) throw error;
+  });
   return { ok: true, tabId };
+}
+
+async function tabsCloseBatch(params) {
+  const ids = [...new Set((params.tabIds || []).map(Number).filter(Number.isFinite))];
+  if (!ids.length) return { ok: true, closedTabIds: [] };
+  await ensureAnchorBeforeClosing(ids);
+  for (const id of ids) {
+    await detachDebugger(id).catch(() => {});
+    lastMousePointByTab.delete(id);
+  }
+  await chrome.tabs.remove(ids).catch(async () => {
+    for (const id of ids) {
+      await chrome.tabs.remove(id).catch(() => {});
+    }
+  });
+  return { ok: true, closedTabIds: ids };
+}
+
+async function groupCloseTabs(params) {
+  const explicitIds = (params.tabIds || []).map(Number).filter(Number.isFinite);
+  const groupId = params.groupId != null ? Number(params.groupId) : null;
+  let groupTabIds = [];
+  if (Number.isInteger(groupId) && groupId >= 0) {
+    const inGroup = await chrome.tabs.query({ groupId }).catch(() => []);
+    groupTabIds = inGroup.map((tab) => Number(tab.id)).filter(Number.isFinite);
+  }
+  const allToClose = [...new Set([...explicitIds, ...groupTabIds])];
+  if (!allToClose.length) return { ok: true, closedTabIds: [] };
+  return tabsCloseBatch({ tabIds: allToClose });
+}
+
+function isMissingTabError(error) {
+  const message = String(error?.message || error);
+  return message.includes('No tab with id') || message.includes('No tab with given id');
 }
 
 async function tabsNavigate(params) {
   const tabId = Number(params.tabId);
   if (!params.url) throw new Error('url is required');
+  let chromeGroupId = null;
+  if (params.groupId != null || params.groupTitle) {
+    const existingTab = await chrome.tabs.get(tabId);
+    if (existingTab.groupId == null || existingTab.groupId < 0 || (params.groupId != null && Number(params.groupId) >= 0 && existingTab.groupId !== Number(params.groupId))) {
+      chromeGroupId = await groupTab(tabId, params.groupId);
+      await chrome.tabGroups.update(chromeGroupId, {
+        title: params.groupTitle || 'agent-task',
+        color: normalizeColor(params.groupColor),
+        collapsed: false,
+      }).catch(() => {});
+    } else {
+      chromeGroupId = existingTab.groupId;
+    }
+  }
   if (shouldApplyStealthOverrides(params.url)) {
     await applyStealthCdpOverrides(tabId).catch((error) => console.warn('[BRS] stealth CDP overrides failed', error));
   }
-  await chrome.tabs.update(tabId, { url: params.url, active: Boolean(params.active) });
+  const updateProps = { url: params.url };
+  if (params.active === true) updateProps.active = true;
+  await chrome.tabs.update(tabId, updateProps);
   if (params.waitUntilCompleteMs !== 0) await waitForTabComplete(tabId, params.waitUntilCompleteMs || 15000, params.url).catch(() => {});
-  return { tab: normalizeTab(await chrome.tabs.get(tabId)) };
+  const finalTab = normalizeTab(await chrome.tabs.get(tabId));
+  return { chromeGroupId: chromeGroupId ?? finalTab.groupId, tab: finalTab };
 }
 
 async function tabsGet(params) {
@@ -170,8 +308,7 @@ async function groupUpdate(params) {
 
 async function cdpExecute(params) {
   const tabId = Number(params.tabId);
-  await attachDebugger(tabId);
-  return chrome.debugger.sendCommand({ tabId }, params.method, params.params || {});
+  return sendCdp(tabId, params.method, params.params || {});
 }
 
 function stealthPolicy() {
@@ -219,15 +356,14 @@ function hostMatches(hostname, pattern) {
 async function applyStealthCdpOverrides(tabId) {
   const policy = stealthPolicy();
   if (!policy.enabled) return null;
-  await attachDebugger(tabId);
-  await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {}).catch(() => {});
+  await sendCdp(tabId, 'Network.enable', {}).catch(() => {});
 
   const headers = { ...(policy.extraHeaders || {}) };
   if (policy.headersEnabled && policy.acceptLanguage && !headers['Accept-Language']) {
     headers['Accept-Language'] = String(policy.acceptLanguage);
   }
   if (Object.keys(headers).length > 0) {
-    await chrome.debugger.sendCommand({ tabId }, 'Network.setExtraHTTPHeaders', { headers }).catch(() => {});
+    await sendCdp(tabId, 'Network.setExtraHTTPHeaders', { headers }).catch(() => {});
   }
 
   if (policy.userAgent || policy.acceptLanguage || policy.platform) {
@@ -236,14 +372,14 @@ async function applyStealthCdpOverrides(tabId) {
     if (policy.acceptLanguage) override.acceptLanguage = String(policy.acceptLanguage);
     if (policy.platform) override.platform = String(policy.platform);
     if (policy.userAgentMetadata && typeof policy.userAgentMetadata === 'object') override.userAgentMetadata = policy.userAgentMetadata;
-    if (override.userAgent) await chrome.debugger.sendCommand({ tabId }, 'Network.setUserAgentOverride', override).catch(() => {});
+    if (override.userAgent) await sendCdp(tabId, 'Network.setUserAgentOverride', override).catch(() => {});
   }
 
   if (policy.timezone) {
-    await chrome.debugger.sendCommand({ tabId }, 'Emulation.setTimezoneOverride', { timezoneId: String(policy.timezone) }).catch(() => {});
+    await sendCdp(tabId, 'Emulation.setTimezoneOverride', { timezoneId: String(policy.timezone) }).catch(() => {});
   }
   if (policy.locale) {
-    await chrome.debugger.sendCommand({ tabId }, 'Emulation.setLocaleOverride', { locale: String(policy.locale) }).catch(() => {});
+    await sendCdp(tabId, 'Emulation.setLocaleOverride', { locale: String(policy.locale) }).catch(() => {});
   }
   return { ok: true };
 }
@@ -272,11 +408,10 @@ async function sessionProbe(params) {
       waitUntilCompleteMs: params.waitUntilCompleteMs ?? 15000,
     });
   }
-  await attachDebugger(tabId);
-  await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {}).catch(() => {});
+  await sendCdp(tabId, 'Network.enable', {}).catch(() => {});
   const [tab, cookiesResult, page] = await Promise.all([
     chrome.tabs.get(tabId).then(normalizeTab),
-    chrome.debugger.sendCommand({ tabId }, 'Network.getAllCookies', {}).catch(() => ({ cookies: [] })),
+    sendCdp(tabId, 'Network.getAllCookies', {}).catch(() => ({ cookies: [] })),
     probePageState(tabId, policy),
   ]);
   const cookies = filterProbeCookies(cookiesResult?.cookies || [], policy, tab.url);
@@ -387,7 +522,7 @@ async function probePageState(tabId, policy) {
       passwordInputs: document.querySelectorAll('input[type="password"]').length,
     };
   })()`;
-  const result = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+  const result = await sendCdp(tabId, 'Runtime.evaluate', {
     expression,
     returnByValue: true,
     awaitPromise: true,
@@ -421,7 +556,7 @@ function normalizeCookie(cookie) {
 }
 
 async function buildStorageState(tabId, cookies) {
-  const originResult = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+  const originResult = await sendCdp(tabId, 'Runtime.evaluate', {
     expression: `(() => {
       const readStorage = (storage) => {
         const rows = [];
@@ -479,8 +614,7 @@ function cloneJson(value) {
 
 async function pageHtml(params) {
   const tabId = Number(params.tabId);
-  await attachDebugger(tabId);
-  const result = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+  const result = await sendCdp(tabId, 'Runtime.evaluate', {
     expression: 'document.documentElement ? document.documentElement.outerHTML : document.body?.outerHTML || ""',
     returnByValue: true,
     awaitPromise: true,
@@ -490,21 +624,21 @@ async function pageHtml(params) {
 
 async function screenshotCapture(params) {
   const tabId = Number(params.tabId);
-  await attachDebugger(tabId);
-  await chrome.debugger.sendCommand({ tabId }, 'Page.enable', {}).catch(() => {});
-  const format = params.format === 'png' ? 'png' : 'jpeg';
-  const result = await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
-    format,
-    quality: format === 'jpeg' ? Number(params.quality || 80) : undefined,
-    captureBeyondViewport: Boolean(params.fullPage),
+  return withForegroundTab(tabId, async () => {
+    await sendCdp(tabId, 'Page.enable', {}).catch(() => {});
+    const format = params.format === 'png' ? 'png' : 'jpeg';
+    const result = await sendCdp(tabId, 'Page.captureScreenshot', {
+      format,
+      quality: format === 'jpeg' ? Number(params.quality || 80) : undefined,
+      captureBeyondViewport: Boolean(params.fullPage),
+    });
+    return { data: result.data, format };
   });
-  return { data: result.data, format };
 }
 
 
 async function humanizeWarmup(params) {
   const tabId = Number(params.tabId);
-  await chrome.tabs.update(tabId, { active: true }).catch(() => {});
   const policy = normalizeHumanizePolicy(params.policy || {});
   if (policy.level === 'off') return { ok: true, skipped: true, reason: 'humanize off' };
 
@@ -523,7 +657,6 @@ async function humanizeWarmup(params) {
 
 async function humanizeScroll(params) {
   const tabId = Number(params.tabId);
-  await chrome.tabs.update(tabId, { active: true }).catch(() => {});
   const policy = normalizeHumanizePolicy(params.policy || {});
   if (policy.level === 'off') return { ok: true, skipped: true, reason: 'humanize off' };
 
@@ -549,19 +682,20 @@ async function humanizePause(params) {
 
 async function uiMove(params) {
   const tabId = Number(params.tabId);
-  const point = await resolveUiPoint(tabId, params);
-  await realMouseMove(tabId, point, Number(params.durationMs || 280));
-  return { ok: true, action: 'move', point };
+  return withForegroundTab(tabId, async () => {
+    const point = await resolveUiPoint(tabId, params);
+    await realMouseMove(tabId, point, Number(params.durationMs || 280));
+    return { ok: true, action: 'move', point };
+  });
 }
 
-async function uiClick(params) {
-  const tabId = Number(params.tabId);
+async function performUiClick(tabId, params) {
+  const startedAt = Date.now();
   const point = await resolveUiPoint(tabId, params);
   await realMouseMove(tabId, point, Number(params.moveDurationMs || params.durationMs || 320));
-  await attachDebugger(tabId);
   const button = normalizeMouseButton(params.button);
   const clickCount = Math.max(1, Math.min(3, Number(params.clickCount || 1)));
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+  await sendCdp(tabId, 'Input.dispatchMouseEvent', {
     type: 'mousePressed',
     x: point.x,
     y: point.y,
@@ -569,78 +703,91 @@ async function uiClick(params) {
     clickCount,
   });
   await sleep(Math.max(20, Math.min(250, Number(params.holdMs || 55))));
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+  await sendCdp(tabId, 'Input.dispatchMouseEvent', {
     type: 'mouseReleased',
     x: point.x,
     y: point.y,
     button,
     clickCount,
   });
-  return { ok: true, action: 'click', point, button, clickCount };
+  await sleep(120);
+  const openedTabs = await collectRecentChildTabs(tabId, startedAt);
+  return { ok: true, action: 'click', point, button, clickCount, ...(openedTabs.length ? { openedTabs } : {}) };
+}
+
+async function uiClick(params) {
+  const tabId = Number(params.tabId);
+  return withForegroundTab(tabId, () => performUiClick(tabId, params));
 }
 
 async function uiType(params) {
   const tabId = Number(params.tabId);
   const text = String(params.text ?? '');
   if (!text && params.text !== '') throw new Error('text is required');
-  if (params.selector || params.textSelector || params.targetText || isFinitePoint(params)) {
-    await uiClick({ ...params, clickCount: 1 });
-  }
-  await attachDebugger(tabId);
-  const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 35));
-  const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 140));
-  for (const char of text) {
-    await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text: char });
-    if (maxDelayMs > 0) await sleep(randomInt(minDelayMs, maxDelayMs));
-  }
-  return { ok: true, action: 'type', length: text.length };
+  return withForegroundTab(tabId, async () => {
+    if (params.selector || params.textSelector || params.targetText || isFinitePoint(params)) {
+      await performUiClick(tabId, { ...params, clickCount: 1 });
+    }
+    const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 35));
+    const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 140));
+    for (const char of text) {
+      await sendCdp(tabId, 'Input.insertText', { text: char });
+      if (maxDelayMs > 0) await sleep(randomInt(minDelayMs, maxDelayMs));
+    }
+    return { ok: true, action: 'type', length: text.length };
+  });
 }
 
 async function uiPress(params) {
   const tabId = Number(params.tabId);
   const keyInfo = keyDescriptor(params.key);
-  await attachDebugger(tabId);
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-    type: 'keyDown',
-    key: keyInfo.key,
-    code: keyInfo.code,
-    windowsVirtualKeyCode: keyInfo.keyCode,
-    nativeVirtualKeyCode: keyInfo.keyCode,
-    text: keyInfo.text,
-    unmodifiedText: keyInfo.text,
+  return withForegroundTab(tabId, async () => {
+    const startedAt = Date.now();
+    await sendCdp(tabId, 'Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: keyInfo.key,
+      code: keyInfo.code,
+      windowsVirtualKeyCode: keyInfo.keyCode,
+      nativeVirtualKeyCode: keyInfo.keyCode,
+      text: keyInfo.text,
+      unmodifiedText: keyInfo.text,
+    });
+    await sleep(Math.max(10, Math.min(220, Number(params.holdMs || 45))));
+    await sendCdp(tabId, 'Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: keyInfo.key,
+      code: keyInfo.code,
+      windowsVirtualKeyCode: keyInfo.keyCode,
+      nativeVirtualKeyCode: keyInfo.keyCode,
+    });
+    await sleep(80);
+    const openedTabs = await collectRecentChildTabs(tabId, startedAt);
+    return { ok: true, action: 'press', key: keyInfo.key, ...(openedTabs.length ? { openedTabs } : {}) };
   });
-  await sleep(Math.max(10, Math.min(220, Number(params.holdMs || 45))));
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
-    type: 'keyUp',
-    key: keyInfo.key,
-    code: keyInfo.code,
-    windowsVirtualKeyCode: keyInfo.keyCode,
-    nativeVirtualKeyCode: keyInfo.keyCode,
-  });
-  return { ok: true, action: 'press', key: keyInfo.key };
 }
 
 async function uiScroll(params) {
   const tabId = Number(params.tabId);
-  const vp = await viewportInfo(tabId);
-  const fallback = ensureStartPoint(tabId, vp);
-  const point = isFinitePoint(params) ? sanitizePoint(params.x, params.y) : fallback;
-  await realMouseMove(tabId, point, Number(params.moveDurationMs || 160));
-  await attachDebugger(tabId);
-  const direction = params.direction === 'up' ? -1 : 1;
-  const count = Math.max(1, Math.min(20, Number(params.count || 1)));
-  const deltaY = Number.isFinite(Number(params.deltaY)) ? Number(params.deltaY) : direction * 520;
-  for (let i = 0; i < count; i += 1) {
-    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-      type: 'mouseWheel',
-      x: point.x,
-      y: point.y,
-      deltaX: Number(params.deltaX || 0),
-      deltaY,
-    });
-    await sleep(Math.max(20, Math.min(1500, Number(params.pauseMs || randomInt(220, 680)))));
-  }
-  return { ok: true, action: 'scroll', point, deltaY, count };
+  return withForegroundTab(tabId, async () => {
+    const vp = await viewportInfo(tabId);
+    const fallback = ensureStartPoint(tabId, vp);
+    const point = isFinitePoint(params) ? sanitizePoint(params.x, params.y) : fallback;
+    await realMouseMove(tabId, point, Number(params.moveDurationMs || 160));
+    const direction = params.direction === 'up' ? -1 : 1;
+    const count = Math.max(1, Math.min(20, Number(params.count || 1)));
+    const deltaY = Number.isFinite(Number(params.deltaY)) ? Number(params.deltaY) : direction * 520;
+    for (let i = 0; i < count; i += 1) {
+      await sendCdp(tabId, 'Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        x: point.x,
+        y: point.y,
+        deltaX: Number(params.deltaX || 0),
+        deltaY,
+      });
+      await sleep(Math.max(20, Math.min(1500, Number(params.pauseMs || randomInt(220, 680)))));
+    }
+    return { ok: true, action: 'scroll', point, deltaY, count };
+  });
 }
 
 async function uiWaitFor(params) {
@@ -665,6 +812,7 @@ async function uiUploadFile(params) {
   await attachDebugger(tabId);
   const result = await chrome.scripting.executeScript({
     target: { tabId },
+    injectImmediately: true,
     args: [selector, file],
     func: (selectorArg, fileArg) => {
       const input = document.querySelector(selectorArg);
@@ -748,11 +896,11 @@ function normalizeHumanizePolicy(policy) {
 }
 
 async function viewportInfo(tabId) {
-  const [frameResult] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: () => ({ width: window.innerWidth || 1280, height: window.innerHeight || 800, x: window.scrollX || 0, y: window.scrollY || 0 }),
-  });
-  return frameResult?.result || { width: 1280, height: 800, x: 0, y: 0 };
+  const evaluated = await sendCdp(tabId, 'Runtime.evaluate', {
+    expression: '({ width: window.innerWidth || 1280, height: window.innerHeight || 800, x: window.scrollX || 0, y: window.scrollY || 0 })',
+    returnByValue: true,
+  }).catch(() => null);
+  return evaluated?.result?.value || { width: 1280, height: 800, x: 0, y: 0 };
 }
 
 function ensureStartPoint(tabId, vp) {
@@ -779,17 +927,17 @@ async function ghostMove(tabId, to, policy) {
     y: Math.max(0, Math.round(point.y)),
   }));
 
-  await chrome.scripting.executeScript({
-    target: { tabId },
-    args: [points],
-    func: (pointsArg) => {
+  await sendCdp(tabId, 'Runtime.evaluate', {
+    expression: `(() => {
+      const pointsArg = ${JSON.stringify(points)};
       for (const p of pointsArg) {
         const target = document.elementFromPoint(p.x, p.y) || document.body || document.documentElement;
         if (target) target.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: p.x, clientY: p.y, screenX: p.x, screenY: p.y, view: window }));
         window.__BRS_LAST_MOUSE__ = { x: p.x, y: p.y, at: Date.now() };
       }
       return window.__BRS_LAST_MOUSE__ || null;
-    },
+    })()`,
+    returnByValue: true,
   }).catch(() => {});
   lastMousePointByTab.set(tabId, { x: to.x, y: to.y });
 }
@@ -797,7 +945,7 @@ async function ghostMove(tabId, to, policy) {
 async function dispatchMouseMoved(tabId, x, y) {
   const safeX = Math.max(0, Math.round(x));
   const safeY = Math.max(0, Math.round(y));
-  await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+  await sendCdp(tabId, 'Runtime.evaluate', {
     expression: `(() => {
       const x = ${safeX};
       const y = ${safeY};
@@ -818,21 +966,22 @@ async function dispatchWheel(tabId, deltaY) {
   const safeX = Math.max(1, Math.round(point.x));
   const safeY = Math.max(1, Math.round(point.y));
   const safeDeltaY = Math.round(Number(deltaY));
-  await chrome.scripting.executeScript({
-    target: { tabId },
-    args: [safeX, safeY, safeDeltaY],
-    func: (x, y, deltaYArg) => {
+  await sendCdp(tabId, 'Runtime.evaluate', {
+    expression: `(() => {
+      const x = ${safeX};
+      const y = ${safeY};
+      const deltaYArg = ${safeDeltaY};
       const target = document.elementFromPoint(x, y) || document.scrollingElement || document.documentElement;
       if (target) target.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: x, clientY: y, deltaY: deltaYArg }));
       window.scrollBy({ top: deltaYArg, left: 0, behavior: 'auto' });
       window.__BRS_LAST_SCROLL__ = { x: window.scrollX || 0, y: window.scrollY || 0, deltaY: deltaYArg, at: Date.now() };
       return window.__BRS_LAST_SCROLL__;
-    },
+    })()`,
+    returnByValue: true,
   }).catch(() => {});
 }
 
 async function realMouseMove(tabId, to, durationMs = 260) {
-  await attachDebugger(tabId);
   const vp = await viewportInfo(tabId);
   const from = ensureStartPoint(tabId, vp);
   const distance = Math.hypot(to.x - from.x, to.y - from.y);
@@ -840,7 +989,7 @@ async function realMouseMove(tabId, to, durationMs = 260) {
   const points = curvePoints(from, to, steps).map((point) => sanitizePoint(point.x, point.y));
   const pauseMs = Math.max(0, Math.min(200, Math.floor(Number(durationMs || 0) / Math.max(1, points.length))));
   for (const point of points) {
-    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+    await sendCdp(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x: point.x,
       y: point.y,
@@ -853,17 +1002,22 @@ async function realMouseMove(tabId, to, durationMs = 260) {
 
 async function resolveUiPoint(tabId, params) {
   if (isFinitePoint(params)) return sanitizePoint(params.x, params.y);
-  const target = await resolveUiTarget(tabId, params);
+  let target = await resolveUiTarget(tabId, params);
+  if (!target?.found) {
+    for (let retry = 0; retry < 3 && !target?.found; retry += 1) {
+      await sleep(120);
+      target = await resolveUiTarget(tabId, params);
+    }
+  }
   if (!target?.found) throw new Error(target?.error || 'UI target not found');
   return sanitizePoint(target.x, target.y);
 }
 
 async function resolveUiTarget(tabId, params = {}) {
-  await attachDebugger(tabId);
   const selector = params.selector || params.textSelector || null;
   const text = params.targetText || params.label || null;
   if (!selector && !text) return { found: false, error: 'selector or targetText is required' };
-  const result = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+  const result = await sendCdp(tabId, 'Runtime.evaluate', {
     expression: `(() => {
       const selector = ${JSON.stringify(selector)};
       const wantedText = ${JSON.stringify(text)};
@@ -873,16 +1027,44 @@ async function resolveUiTarget(tabId, params = {}) {
         const rect = el.getBoundingClientRect();
         return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
       };
-      let element = selector ? document.querySelector(selector) : null;
-      if (!element && wantedText) {
-        const needle = String(wantedText).trim().toLowerCase();
+      let element = null;
+      const needle = wantedText ? String(wantedText).trim().toLowerCase() : null;
+      if (selector) {
+        // When both selector and targetText are given, match the text within the
+        // selector's candidate set (first exact match, then substring). This lets
+        // callers address a specific chip inside a list without nth() selectors.
+        const candidates = Array.from(document.querySelectorAll(selector)).filter(visible);
+        if (candidates.length) {
+          if (needle) {
+            element = candidates.find((c) => (c.innerText || '').trim().toLowerCase() === needle)
+              || candidates.find((c) => (c.innerText || '').toLowerCase().includes(needle))
+              || null;
+          } else {
+            element = candidates[0];
+          }
+        }
+      }
+      if (!element && needle) {
         const matchesText = (candidate) => {
           const textValue = (candidate.innerText || candidate.value || candidate.getAttribute('aria-label') || candidate.getAttribute('title') || '').trim().toLowerCase();
           return textValue && textValue.includes(needle) && visible(candidate);
         };
+        const exactText = (candidate) => {
+          const textValue = (candidate.innerText || candidate.value || candidate.getAttribute('aria-label') || candidate.getAttribute('title') || '').trim().toLowerCase();
+          return textValue === needle;
+        };
         const interactive = Array.from(document.querySelectorAll('button,a,input,textarea,select,label,[role="button"],[contenteditable="true"],[tabindex]'));
         const readable = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,div,main,section,article'));
-        element = interactive.find(matchesText) || readable.find(matchesText) || null;
+        const pool = [...interactive, ...readable].filter(matchesText);
+        // Prefer exact text and the smallest matching element so a click lands on
+        // the leaf control instead of a wrapper container that merely contains it.
+        element = pool.find(exactText)
+          || pool.sort((a, b) => {
+            const ra = a.getBoundingClientRect();
+            const rb = b.getBoundingClientRect();
+            return (ra.width * ra.height) - (rb.width * rb.height);
+          })[0]
+          || null;
       }
       if (!element || !visible(element)) return { found: false };
       element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
@@ -1008,23 +1190,56 @@ function randomFloat(min, max) {
 }
 
 async function attachDebugger(tabId) {
-  if (attachedTabs.has(tabId)) return;
+  const id = Number(tabId);
+  if (attachedTabs.has(id)) return;
   try {
-    await chrome.debugger.attach({ tabId }, CDP_VERSION);
-    attachedTabs.add(tabId);
+    await chrome.debugger.attach({ tabId: id }, CDP_VERSION);
+    attachedTabs.add(id);
   } catch (error) {
     if (String(error?.message || error).includes('Another debugger')) {
-      attachedTabs.add(tabId);
+      attachedTabs.add(id);
       return;
     }
     throw error;
   }
 }
 
+async function sendCdp(tabId, method, params = {}) {
+  const id = Number(tabId);
+  await attachDebugger(id);
+  try {
+    return await chrome.debugger.sendCommand({ tabId: id }, method, params);
+  } catch (error) {
+    const message = String(error?.message || error);
+    if (message.includes('Debugger is not attached') || message.includes('Detached while handling command')) {
+      attachedTabs.delete(id);
+      await attachDebugger(id);
+      return chrome.debugger.sendCommand({ tabId: id }, method, params);
+    }
+    throw error;
+  }
+}
+
 async function detachDebugger(tabId) {
-  if (!attachedTabs.has(tabId)) return;
-  try { await chrome.debugger.detach({ tabId }); } catch (_) {}
-  attachedTabs.delete(tabId);
+  const id = Number(tabId);
+  if (!attachedTabs.has(id)) return;
+  try { await chrome.debugger.detach({ tabId: id }); } catch (_) {}
+  attachedTabs.delete(id);
+}
+
+async function collectRecentChildTabs(openerTabId, sinceMs) {
+  const entries = recentChildTabsByOpener.get(Number(openerTabId)) || [];
+  const matching = entries.filter((entry) => entry.at >= sinceMs - 25);
+  if (!matching.length) return [];
+  const remaining = entries.filter((entry) => entry.at < sinceMs - 25 && Date.now() - entry.at < 30000);
+  if (remaining.length) recentChildTabsByOpener.set(Number(openerTabId), remaining);
+  else recentChildTabsByOpener.delete(Number(openerTabId));
+  const tabs = [];
+  for (const entry of matching) {
+    const tab = await chrome.tabs.get(entry.tabId).catch(() => null);
+    if (tab) tabs.push(normalizeTab(tab));
+  }
+  return tabs;
 }
 
 function waitForTabComplete(tabId, timeoutMs, expectedUrl = null) {
@@ -1068,6 +1283,7 @@ function normalizeTab(tab) {
   return {
     id: tab.id,
     windowId: tab.windowId,
+    openerTabId: tab.openerTabId ?? null,
     title: tab.title || '',
     url: tab.url || '',
     active: Boolean(tab.active),
@@ -1080,6 +1296,56 @@ function normalizeColor(color) {
   const allowed = new Set(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
   return allowed.has(color) ? color : 'blue';
 }
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (source?.tabId != null) attachedTabs.delete(Number(source.tabId));
+});
+
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!tab?.id) return;
+  const openerTabId = tab.openerTabId != null ? Number(tab.openerTabId) : null;
+  if (openerTabId != null) {
+    const list = recentChildTabsByOpener.get(openerTabId) || [];
+    list.push({ tabId: Number(tab.id), at: Date.now() });
+    recentChildTabsByOpener.set(openerTabId, list.slice(-10));
+    const opener = await chrome.tabs.get(openerTabId).catch(() => null);
+    if (opener && opener.groupId != null && opener.groupId >= 0) {
+      await chrome.tabs.group({ groupId: opener.groupId, tabIds: [tab.id] }).catch(() => {});
+    }
+    const latest = await chrome.tabs.get(tab.id).catch(() => tab);
+    send({
+      jsonrpc: '2.0',
+      method: 'extension.tabCreated',
+      params: {
+        tab: normalizeTab(latest),
+        openerTabId,
+      },
+    });
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!tab || tab.groupId == null || tab.groupId < 0) return;
+  if (changeInfo.status === 'complete' || changeInfo.url) {
+    send({
+      jsonrpc: '2.0',
+      method: 'extension.tabUpdated',
+      params: { tab: normalizeTab(tab) },
+    });
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  const id = Number(tabId);
+  attachedTabs.delete(id);
+  lastMousePointByTab.delete(id);
+  recentChildTabsByOpener.delete(id);
+  send({
+    jsonrpc: '2.0',
+    method: 'extension.tabRemoved',
+    params: { tabId: id },
+  });
+});
 
 connect();
 chrome.alarms.create('keepalive', { periodInMinutes: 0.5 });

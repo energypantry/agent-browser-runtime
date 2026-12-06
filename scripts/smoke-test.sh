@@ -102,7 +102,7 @@ log "compose config"
 docker compose config >/tmp/agent-browser-runtime-compose-config.txt
 
 log "compose up --build -d"
-docker compose up --build -d >/tmp/agent-browser-runtime-smoke-up.log
+COMPOSE_PROGRESS=plain docker compose --progress plain up --build -d >/tmp/agent-browser-runtime-smoke-up.log 2>&1
 
 log "waiting for broker/extension"
 for _ in $(seq 1 30); do

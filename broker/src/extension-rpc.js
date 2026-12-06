@@ -4,11 +4,17 @@ export class ExtensionRpc {
     this.sockets = new Set();
     this.pending = new Map();
     this.waiters = new Set();
+    this.eventHandlers = new Set();
     this.nextId = 1;
   }
 
   get connected() {
     return Boolean(this.#activeSocket());
+  }
+
+  onEvent(handler) {
+    if (typeof handler === 'function') this.eventHandlers.add(handler);
+    return () => this.eventHandlers.delete(handler);
   }
 
   attach(socket) {
@@ -95,5 +101,12 @@ export class ExtensionRpc {
     }
 
     this.logger.info?.({ extensionEvent: msg }, 'extension event');
+    if (msg.method) {
+      for (const handler of this.eventHandlers) {
+        Promise.resolve(handler(msg)).catch((error) => {
+          this.logger.warn?.({ error, method: msg.method }, 'extension event handler failed');
+        });
+      }
+    }
   }
 }

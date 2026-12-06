@@ -30,8 +30,9 @@ Endpoints:
 ## Operating Rules
 
 - Run `./cli/brs.js status` before browser work. `extensionConnected: true` means the companion extension is ready.
-- Use broker leases; one lease maps to one real Chrome Tab Group.
-- For continuous work on the same site/task, keep one lease and one tab: start with `browse-start`, then use `browse-nav`, `browse-html`, `browse-screenshot`, and `browse-end`. Repeated one-shot `fetch` calls create extra leases/tab groups and should be reserved for smoke checks or isolated single-page evidence.
+- **Unique identity per concurrent agent**: pass a unique `--agent <agent-id>` or export `BRS_AGENT_ID=<agent-id>` for each parallel agent. Never share `--agent demo-agent` across concurrent agents.
+- **Pin to 1 Tab Group + 1 Tab**: one `agentId` maps to one sticky Chrome Tab Group and one primary tab. Start with `browse-start`, then reuse that same group and tab with `ui`, `browse-nav`, `browse-html`, `browse-screenshot`, and `extract` (all auto-bind to the agent's active session even without positional `<leaseId> <tabId>`). Do not open new groups or extra tabs unless explicitly required (`--new-tab` / `--new-group`).
+- **Always close tabs when finished**: call `./cli/brs.js browse-end --agent <agent-id>` in `finally` / `trap EXIT`, or run scripts via `./cli/brs.js run --agent <agent-id> --url <url> -- <cmd>` so tabs and groups always close on completion or failure.
 - Keep at least 70 ms between broker-driven browser requests.
 - For unknown or sensitive platforms, serialize per target site and use seconds-to-minutes cooldowns.
 - Use noVNC for login, Captcha, MFA, sliders, and account-safety checks.
@@ -51,17 +52,18 @@ This rule applies to every target site, not only LinkedIn.
 ## Commands
 
 ```bash
+export BRS_AGENT_ID="openclaw-worker-1"
 ./cli/brs.js status
-./cli/brs.js fetch https://example.com --agent demo-agent --task smoke --screenshot --humanize enhanced
-./cli/brs.js browse-start https://example.com --agent demo-agent --task research
-./cli/brs.js browse-nav <leaseId> <tabId> https://example.com/page-2 --screenshot
-./cli/brs.js browse-html <leaseId> <tabId>
-./cli/brs.js browse-end <leaseId>
-./cli/brs.js probe-session linkedin --humanize off --cooldown false
-./cli/brs.js extract example.extract.js https://example.com --agent demo-agent --task extractor-smoke --screenshot --save-html
-./cli/brs.js acquire --agentId demo-agent --taskId research --domain example.com
-./cli/brs.js open <leaseId> https://example.com
-./cli/brs.js release <leaseId>
+./cli/brs.js browse-start https://example.com --task research
+./cli/brs.js ui click --target-text "More information"
+./cli/brs.js browse-html
+./cli/brs.js browse-screenshot --full-page
+./cli/brs.js browse-nav https://example.com/page-2 --screenshot
+./cli/brs.js extract example.extract.js
+./cli/brs.js browse-end
+
+# Task wrapper with guaranteed tab/group cleanup on exit or error:
+./cli/brs.js run --agent openclaw-worker-1 --url https://example.com -- python3 task.py
 ```
 
 ## Browser Consistency

@@ -81,7 +81,7 @@ Profile reset policy: `BOT_RUNTIME_SIGNATURE` changes no longer wipe the persist
 
 ## Lease model
 
-A lease represents one agent/task workspace.
+A lease represents one agent workspace pinned to one real Chrome Tab Group.
 
 Required fields:
 
@@ -92,7 +92,14 @@ Required fields:
 - `mode`: `shared-context-tab-group | isolated-context | dedicated-runtime`
 - `chromeGroupId`
 - `status`: `allocated | released | expired`
-- `createdAt`, `expiresAt`
+- `createdAt`, `expiresAt`, `lastActiveAt`, `idleTtlMs`, `maxTabs`
+
+Lifecycle & concurrency invariants:
+
+- **Sticky agent group**: `POST /leases` reuses an active (`allocated`, non-expired) `shared-context-tab-group` lease for the same named `agentId` unless `newLease: true` / `isolated: true` is passed.
+- **Single primary tab by default**: `POST /leases/:id/tabs` navigates and reuses the lease's primary open tab unless `newTab: true` is passed. Active agent leases are also automatically reused by `fetch-page`, `extract`, and `probe` unless `isolated: true` is set.
+- **Popup containment**: child tabs opened from a leased tab (`openerTabId`) are automatically grouped into the parent's `chromeGroupId`, tracked in SQLite, capped to `maxTabs` (default `2`), and closed when the lease releases or expires.
+- **TTL + idle reaper**: the broker sweeps active leases every `BRS_LEASE_SWEEP_INTERVAL_MS` (default `15s`), closing all group/lease tabs (while keeping an `about:blank` window anchor so Chromium never exits) when `expiresAt` or `idleTtlMs` (`BRS_LEASE_IDLE_TTL_MS`, default `3m`; `15m` for `human-handoff`) elapses.
 
 MVP supports `shared-context-tab-group` only. Other modes are reserved API-compatible future work.
 

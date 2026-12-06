@@ -20,6 +20,9 @@ export class Store {
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
+        last_active_at TEXT,
+        idle_ttl_ms INTEGER,
+        max_tabs INTEGER,
         released_at TEXT
       );
       CREATE TABLE IF NOT EXISTS tabs (
@@ -28,6 +31,8 @@ export class Store {
         url TEXT,
         title TEXT,
         status TEXT NOT NULL,
+        opener_tab_id INTEGER,
+        is_primary INTEGER DEFAULT 0,
         created_at TEXT NOT NULL,
         closed_at TEXT,
         FOREIGN KEY (lease_id) REFERENCES leases(id)
@@ -68,14 +73,86 @@ export class Store {
         FOREIGN KEY (job_id) REFERENCES jobs(id)
       );
     `);
+    this.#migrate();
+  }
+
+  #migrate() {
+    const leaseCols = new Set(this.db.prepare('PRAGMA table_info(leases)').all().map((row) => row.name));
+    if (!leaseCols.has('last_active_at')) this.db.exec('ALTER TABLE leases ADD COLUMN last_active_at TEXT');
+    if (!leaseCols.has('idle_ttl_ms')) this.db.exec('ALTER TABLE leases ADD COLUMN idle_ttl_ms INTEGER');
+    if (!leaseCols.has('max_tabs')) this.db.exec('ALTER TABLE leases ADD COLUMN max_tabs INTEGER');
+
+    const tabCols = new Set(this.db.prepare('PRAGMA table_info(tabs)').all().map((row) => row.name));
+    if (!tabCols.has('opener_tab_id')) this.db.exec('ALTER TABLE tabs ADD COLUMN opener_tab_id INTEGER');
+    if (!tabCols.has('is_primary')) this.db.exec('ALTER TABLE tabs ADD COLUMN is_primary INTEGER DEFAULT 0');
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_leases_agent_status ON leases(agent_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_tabs_lease_status ON tabs(lease_id, status, created_at ASC);
+    `);
   }
 
   createLease(lease) {
+    const lastActiveAt = lease.lastActiveAt || lease.createdAt;
     this.db.prepare(`INSERT INTO leases
-      (id, agent_id, task_id, domain, mode, chrome_group_id, title, color, status, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(lease.id, lease.agentId, lease.taskId, lease.domain, lease.mode, lease.chromeGroupId ?? null, lease.title, lease.color, lease.status, lease.createdAt, lease.expiresAt);
-    return lease;
+      (id, agent_id, task_id, domain, mode, chrome_group_id, title, color, status, created_at, expires_at, last_active_at, idle_ttl_ms, max_tabs)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        lease.id,
+        lease.agentId,
+        lease.taskId,
+        lease.domain ?? null,
+        lease.mode,
+        lease.chromeGroupId ?? null,
+        lease.title ?? null,
+        lease.color ?? null,
+        lease.status,
+        lease.createdAt,
+        lease.expiresAt,
+        lastActiveAt,
+        lease.idleTtlMs ?? null,
+        lease.maxTabs ?? null,
+      );
+    return this.getLease(lease.id);
+  }
+
+  updateLease(id, patch) {
+    const fields = [];
+    const args = [];
+    const mapping = {
+      agentId: 'agent_id',
+      taskId: 'task_id',
+      chromeGroupId: 'chrome_group_id',
+      createdAt: 'created_at',
+      expiresAt: 'expires_at',
+      lastActiveAt: 'last_active_at',
+      idleTtlMs: 'idle_ttl_ms',
+      maxTabs: 'max_tabs',
+      releasedAt: 'released_at',
+    };
+    for (const [key, value] of Object.entries(patch)) {
+      const column = mapping[key] || key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+      fields.push(`${column} = ?`);
+      args.push(value);
+    }
+    if (!fields.length) return this.getLease(id);
+    args.push(id);
+    this.db.prepare(`UPDATE leases SET ${fields.join(', ')} WHERE id = ?`).run(...args);
+    return this.getLease(id);
+  }
+
+  touchLease(id, { ttlMs = null, nowMs = Date.now() } = {}) {
+    const existing = this.getLease(id);
+    if (!existing || existing.status !== 'allocated') return existing;
+    const nowIso = new Date(nowMs).toISOString();
+    let expiresAt = existing.expiresAt;
+    if (ttlMs && Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0) {
+      const candidateMs = nowMs + Number(ttlMs);
+      const currentMs = Date.parse(existing.expiresAt || '') || 0;
+      if (candidateMs > currentMs) expiresAt = new Date(candidateMs).toISOString();
+    }
+    this.db.prepare('UPDATE leases SET last_active_at = ?, expires_at = ? WHERE id = ?').run(nowIso, expiresAt, id);
+    return this.getLease(id);
   }
 
   updateLeaseGroup(id, chromeGroupId) {
@@ -90,17 +167,51 @@ export class Store {
     return mapLease(this.db.prepare('SELECT * FROM leases WHERE id = ?').get(id));
   }
 
-  listLeases({ activeOnly = false } = {}) {
-    const sql = activeOnly
-      ? "SELECT * FROM leases WHERE status = 'allocated' ORDER BY created_at DESC"
-      : 'SELECT * FROM leases ORDER BY created_at DESC LIMIT 200';
-    return this.db.prepare(sql).all().map(mapLease);
+  findActiveLeaseByAgent(agentId, { mode = null } = {}) {
+    if (!agentId) return null;
+    const row = mode
+      ? this.db.prepare("SELECT * FROM leases WHERE agent_id = ? AND status = 'allocated' AND mode = ? ORDER BY created_at DESC LIMIT 1").get(String(agentId), String(mode))
+      : this.db.prepare("SELECT * FROM leases WHERE agent_id = ? AND status = 'allocated' ORDER BY created_at DESC LIMIT 1").get(String(agentId));
+    return mapLease(row);
+  }
+
+  findActiveLeaseByChromeGroupId(chromeGroupId) {
+    if (chromeGroupId == null || Number(chromeGroupId) < 0) return null;
+    return mapLease(
+      this.db.prepare("SELECT * FROM leases WHERE chrome_group_id = ? AND status = 'allocated' ORDER BY created_at DESC LIMIT 1").get(Number(chromeGroupId)),
+    );
+  }
+
+  listLeases({ activeOnly = false, agentId = null } = {}) {
+    const where = [];
+    const args = [];
+    if (activeOnly) where.push("status = 'allocated'");
+    if (agentId) {
+      where.push('agent_id = ?');
+      args.push(String(agentId));
+    }
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = activeOnly ? '' : 'LIMIT 200';
+    const sql = `SELECT * FROM leases ${clause} ORDER BY created_at DESC ${limit}`;
+    return this.db.prepare(sql).all(...args).map(mapLease);
   }
 
   addTab(tab) {
-    this.db.prepare(`INSERT OR REPLACE INTO tabs (id, lease_id, url, title, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)`)
-      .run(tab.id, tab.leaseId, tab.url ?? null, tab.title ?? null, tab.status, tab.createdAt);
+    const existingOpen = this.listOpenTabs(tab.leaseId);
+    const isPrimary = tab.isPrimary != null ? (tab.isPrimary ? 1 : 0) : (existingOpen.length === 0 ? 1 : 0);
+    this.db.prepare(`INSERT OR REPLACE INTO tabs (id, lease_id, url, title, status, opener_tab_id, is_primary, created_at, closed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        tab.id,
+        tab.leaseId,
+        tab.url ?? null,
+        tab.title ?? null,
+        tab.status,
+        tab.openerTabId ?? null,
+        isPrimary,
+        tab.createdAt,
+        tab.closedAt ?? null,
+      );
   }
 
   getTab(tabId) {
@@ -128,6 +239,13 @@ export class Store {
     const rows = leaseId
       ? this.db.prepare('SELECT * FROM tabs WHERE lease_id = ? ORDER BY created_at DESC').all(leaseId)
       : this.db.prepare('SELECT * FROM tabs ORDER BY created_at DESC LIMIT 300').all();
+    return rows.map(mapTab);
+  }
+
+  listOpenTabs(leaseId = null) {
+    const rows = leaseId
+      ? this.db.prepare("SELECT * FROM tabs WHERE lease_id = ? AND status != 'closed' ORDER BY is_primary DESC, created_at ASC, id ASC").all(leaseId)
+      : this.db.prepare("SELECT * FROM tabs WHERE status != 'closed' ORDER BY is_primary DESC, created_at ASC, id ASC").all();
     return rows.map(mapTab);
   }
 
@@ -215,17 +333,23 @@ function mapLease(row) {
     status: row.status,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
+    lastActiveAt: row.last_active_at || row.created_at,
+    idleTtlMs: row.idle_ttl_ms ?? null,
+    maxTabs: row.max_tabs ?? null,
     releasedAt: row.released_at,
   };
 }
 
 function mapTab(row) {
+  if (!row) return null;
   return {
     id: row.id,
     leaseId: row.lease_id,
     url: row.url,
     title: row.title,
     status: row.status,
+    openerTabId: row.opener_tab_id ?? null,
+    isPrimary: Boolean(row.is_primary),
     createdAt: row.created_at,
     closedAt: row.closed_at,
   };
