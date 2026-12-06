@@ -15,9 +15,21 @@ export const schema = {
   additionalProperties: false,
   properties: {
     mode: { type: 'string', enum: ['auto', 'search', 'note', 'profile'], default: 'auto' },
-    maxNotes: { type: 'integer', default: 20 },
-    maxSearchScrolls: { type: 'integer', default: 3 },
-    searchScrollPauseMs: { type: 'integer', default: 1500 },
+    maxNotes: { type: 'integer', default: 100, minimum: 1, maximum: 500 },
+    maxSearchScrolls: { type: 'integer', default: 20 },
+    searchScrollPauseMs: { type: 'integer', default: 1800 },
+    // --- filter panel options (applied by clicking the real 筛选 panel) ---
+    // sort: general=综合, latest=最新, likes=最多点赞, comments=最多评论, collects=最多收藏
+    sort: { type: 'string', enum: ['general', 'latest', 'likes', 'comments', 'collects'] },
+    // noteType: any=不限, video=视频, image=图文
+    noteType: { type: 'string', enum: ['any', 'video', 'image'] },
+    // publishTime: any=不限, day=一天内, week=一周内, halfYear=半年内
+    publishTime: { type: 'string', enum: ['any', 'day', 'week', 'halfYear'] },
+    // searchScope: any=不限, seen=已看过, unseen=未看过, followed=已关注
+    searchScope: { type: 'string', enum: ['any', 'seen', 'unseen', 'followed'] },
+    // distance: any=不限, city=同城, nearby=附近
+    distance: { type: 'string', enum: ['any', 'city', 'nearby'] },
+    applyFilters: { type: 'boolean', default: false },
     pageLoadWaitMs: { type: 'integer', default: 3000 },
     commentScrollIterations: { type: 'integer', default: 6 },
     commentScrollWaitMs: { type: 'integer', default: 800 },
@@ -47,35 +59,141 @@ export async function extract({ pageHtml = '', url, finalUrl, params = {}, ui })
 }
 
 async function extractSearch({ pageHtml, url, finalUrl, params, ui }) {
-  const maxNotes = params.maxNotes ?? 20;
-  const maxScrolls = params.maxSearchScrolls ?? 3;
-  const pauseMs = params.searchScrollPauseMs ?? 1500;
+  const maxNotes = Math.min(Math.max(params.maxNotes ?? 100, 1), 500);
+  const maxScrolls = params.maxSearchScrolls ?? 20;
+  const pauseMs = params.searchScrollPauseMs ?? 1800;
 
   try { await ui?.waitFor?.({ selector: 'section.note-item', timeoutMs: 15000 }); } catch (_) {}
 
-  let html = pageHtml || '';
-  for (let i = 0; i < maxScrolls; i += 1) {
-    await ui?.scroll?.({ count: 1, deltaY: 900, pauseMs }).catch(() => {});
-    await sleep(pauseMs);
-    const refreshed = await ui?.html?.({ timeoutMs: 30000 }).catch(() => null);
-    if (refreshed?.html) html = refreshed.html;
-  }
-  if (!html) {
-    const refreshed = await ui?.html?.({ timeoutMs: 30000 }).catch(() => null);
-    html = refreshed?.html || '';
+  // The search feed is a VIRTUAL LIST: the DOM only ever renders ~30
+  // section.note-item cards and recycles them as you scroll. So we must
+  // accumulate a union of unique notes across every scroll snapshot instead
+  // of counting the latest one.
+  const filterReport = await applySearchFilters({ params, ui });
+
+  const collected = new Map();
+  const absorb = (html) => {
+    if (!html) return;
+    for (const note of parseSearchNotes(html)) {
+      if (!collected.has(note.xhsNoteId)) collected.set(note.xhsNoteId, note);
+    }
+  };
+  absorb(pageHtml);
+  // pageHtml was captured before the filter clicks; once filters changed the
+  // feed it is stale content and must not leak into the results. Grab a fresh
+  // snapshot right away so the top of the (re-sorted) feed is not lost — the
+  // scroll loop only captures after the first scroll.
+  if (filterReport.applied.length) {
+    collected.clear();
+    const fresh = await ui?.html?.({ timeoutMs: 30000 }).catch(() => null);
+    absorb(fresh?.html);
   }
 
-  const notes = parseSearchNotes(html).slice(0, maxNotes);
+  let prevCount = -1;
+  let staleRounds = 0;
+  for (let i = 0; i < maxScrolls; i += 1) {
+    await ui?.scroll?.({ count: 1, deltaY: 1400, pauseMs }).catch(() => {});
+    await sleep(pauseMs);
+    const refreshed = await ui?.html?.({ timeoutMs: 30000 }).catch(() => null);
+    absorb(refreshed?.html);
+    const curCount = collected.size;
+    if (curCount >= maxNotes) break;          // have enough
+    if (curCount === prevCount) {
+      staleRounds += 1;
+      if (staleRounds >= 4) break;            // feed exhausted / no more results
+    } else {
+      staleRounds = 0;
+    }
+    prevCount = curCount;
+  }
+  const allNotes = [...collected.values()];
+  const notes = allNotes.slice(0, maxNotes);
   return {
     source: 'xiaohongshu',
     kind: 'search_results',
     url: finalUrl || url,
     keyword: extractKeyword(url, finalUrl),
     total: notes.length,
+    availableOnPage: allNotes.length,
+    filters: filterReport,
     urls: notes.map((note) => note.url),
     noteIds: notes.map((note) => note.xhsNoteId),
     notes,
   };
+}
+
+// Map human filter params -> the exact chip labels shown in the 筛选 panel.
+// Panel structure (2026-08 web UI):
+//   trigger  = div.filter                 (toggle: click opens, click again closes)
+//   panel    = div.filters-wrapper        (only rendered while open)
+//   groups   = div.filters > span label + div.tag-container > div.tags chips
+//   groups   = 排序依据(综合/最新/最多点赞/最多评论/最多收藏)
+//              笔记类型(不限/视频/图文) 发布时间(不限/一天内/一周内/半年内)
+//              搜索范围(不限/已看过/未看过/已关注) 位置距离(不限/同城/附近)
+// Notes: URL params (sort=...&date_filter=...) are ignored by the web UI, the
+// panel drives internal state only. The panel is a toggle, so we verify open/
+// closed state via the DOM after every click instead of assuming.
+async function applySearchFilters({ params, ui }) {
+  const want = [];
+  const sortLabel = { general: '综合', latest: '最新', likes: '最多点赞', comments: '最多评论', collects: '最多收藏' };
+  const typeLabel = { any: '不限', video: '视频', image: '图文' };
+  const timeLabel = { any: '不限', day: '一天内', week: '一周内', halfYear: '半年内' };
+  const scopeLabel = { any: '不限', seen: '已看过', unseen: '未看过', followed: '已关注' };
+  const distLabel = { any: '不限', city: '同城', nearby: '附近' };
+  if (params.sort && params.sort !== 'general') want.push({ group: '排序', label: sortLabel[params.sort] });
+  if (params.noteType && params.noteType !== 'any') want.push({ group: '类型', label: typeLabel[params.noteType] });
+  if (params.publishTime && params.publishTime !== 'any') want.push({ group: '时间', label: timeLabel[params.publishTime] });
+  if (params.searchScope && params.searchScope !== 'any') want.push({ group: '范围', label: scopeLabel[params.searchScope] });
+  if (params.distance && params.distance !== 'any') want.push({ group: '距离', label: distLabel[params.distance] });
+  const report = { applied: [], failed: [] };
+  if (!want.length || params.applyFilters === false) return report;
+
+  const isPanelOpen = async () => {
+    const res = await ui?.html?.({ timeoutMs: 30000 }).catch(() => null);
+    return !!res?.html && res.html.includes('filters-wrapper') && res.html.includes('排序依据');
+  };
+  const setPanel = async (open) => {
+    for (let i = 0; i < 3; i += 1) {
+      if ((await isPanelOpen()) === open) return true;
+      // The filter row + panel anchor to the top of the feed. After deep
+      // scrolling the anchor sits far outside the viewport and the virtualized
+      // list re-renders lazily, so clicks measured after a big scrollIntoView
+      // jump can land stale. Always return to the top of the feed first.
+      await ui?.scroll?.({ count: 3, deltaY: -12000, pauseMs: 300 }).catch(() => {});
+      await sleep(600);
+      await ui?.click?.({ selector: 'div.filter', pauseAfterMs: 900 }).catch(() => null);
+      await sleep(900);
+    }
+    return (await isPanelOpen()) === open;
+  };
+
+  if (!(await setPanel(true))) {
+    report.failed.push('panel:无法打开筛选面板');
+    return report;
+  }
+  for (const w of want) {
+    if (!w.label) continue;
+    // Panel can auto-collapse after a pick; make sure it is open before each
+    // chip. The panel plays an opening animation — clicking a chip mid-
+    // animation measures a stale position, so let it settle first.
+    await setPanel(true);
+    await sleep(1000);
+    const res = await ui?.click?.({
+      selector: 'div.filters-wrapper div.tags',
+      targetText: w.label,
+      pauseAfterMs: 800,
+    }).catch(() => null);
+    if (res?.ok) {
+      report.applied.push(`${w.group}:${w.label}`);
+    } else {
+      report.failed.push(`${w.group}:${w.label}`);
+    }
+    await sleep(600);
+  }
+  // Collapse the panel so it doesn't cover cards while scrolling.
+  await setPanel(false);
+  await sleep(800);
+  return report;
 }
 
 async function extractNote({ pageHtml, url, finalUrl, params, ui }) {
@@ -206,7 +324,10 @@ function parseSearchCard(block) {
   ]);
   const coverImage = decodeHtml(firstMatch(block, /<img[^>]*src="([^"]+)"/i));
   const likeCount = firstClean(block, [/<span[^>]*class="[^"]*\bcount\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i]);
-  return { xhsNoteId, url, title, authorName, coverImage, likeCount };
+  const publishedAt = firstClean(block, [
+    /<(?:span|div)[^>]*class="[^"]*\btime\b[^"]*"[^>]*>([^<]{1,20})/i,
+  ]);
+  return { xhsNoteId, url, title, authorName, coverImage, likeCount, publishedAt };
 }
 
 function parseNoteHtml(html, postUrl) {
