@@ -13,9 +13,10 @@ Use Agent Browser Runtime when an agent needs a compose-managed real Chrome runt
 
 ## Runtime
 
-Start from the repository root:
+Start on **OrbStack** (macOS) or Compose v2 from the repository root:
 
 ```bash
+orbctl start && docker context use orbstack   # macOS (OrbStack)
 cp .env.example .env
 docker compose up --build -d
 ./scripts/smoke-test.sh

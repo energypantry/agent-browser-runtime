@@ -9,9 +9,10 @@ Use this skill when an agent needs a real, persistent browser runtime for page e
 
 ## Runtime
 
-This skill expects the project stack to be running from the Agent Browser Runtime repository root:
+This skill expects the project stack to be running on **OrbStack** (macOS) or Compose v2 from the Agent Browser Runtime repository root:
 
 ```bash
+orbctl start && docker context use orbstack   # macOS (OrbStack)
 cp .env.example .env
 docker compose up --build -d
 ./scripts/smoke-test.sh

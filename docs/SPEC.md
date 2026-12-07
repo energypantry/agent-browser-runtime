@@ -13,7 +13,7 @@ Provide a compose-managed, persistent real-browser runtime that multiple agents 
 
 ## Deployment
 
-Docker Compose owns the runtime:
+OrbStack (macOS, recommended) or Linux Compose v2 owns the runtime via `docker-compose.yml`:
 
 ```text
 agent-browser-runtime
@@ -22,7 +22,7 @@ agent-browser-runtime
 └─ chrome-runtime  # Chromium + noVNC + persistent profile + companion extension
 ```
 
-Host bindings are loopback-only:
+On macOS, prefer **OrbStack** (`orbctl start && docker context use orbstack`) for dynamic memory allocation, fast startup, and clean container isolation without Docker Desktop's static multi-GB VM overhead. Host bindings are loopback-only:
 
 - Broker: `http://127.0.0.1:17890`
 - CDP proxy: `http://127.0.0.1:19223`

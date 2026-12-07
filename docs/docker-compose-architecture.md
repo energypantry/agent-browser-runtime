@@ -1,6 +1,6 @@
-# Docker Compose Architecture
+# Compose Architecture (OrbStack)
 
-Agent Browser Runtime is a compose-managed local browser runtime. Agents talk to the broker; the broker talks to a Chrome companion extension over WebSocket; the extension executes Chrome-native tab/group/debugger operations.
+Agent Browser Runtime is a compose-managed local browser runtime running on **OrbStack** (macOS, recommended) or standard Linux Compose v2. Agents talk to the broker; the broker talks to a Chrome companion extension over WebSocket; the extension executes Chrome-native tab/group/debugger operations inside the isolated container runtime without stealing macOS host focus.
 
 ```text
 Agents / skills

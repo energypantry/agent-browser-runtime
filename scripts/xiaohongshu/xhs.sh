@@ -36,9 +36,18 @@ TASK="xhs-search"
 log(){ echo "[xhs] $*" >&2; }
 
 ensure_docker(){
+  if command -v orbctl >/dev/null 2>&1; then
+    if ! docker info >/dev/null 2>&1; then
+      log "Container runtime not running; starting OrbStack..."
+      orbctl start >/dev/null 2>&1 || open -a OrbStack 2>/dev/null || true
+      docker context use orbstack >/dev/null 2>&1 || true
+      for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
+    fi
+    return 0
+  fi
   if ! docker info >/dev/null 2>&1; then
-    log "Docker not running; starting Docker Desktop..."
-    open -a Docker 2>/dev/null || true
+    log "Docker daemon not running; attempting OrbStack/Docker startup..."
+    open -a OrbStack 2>/dev/null || systemctl start docker 2>/dev/null || true
     for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 5; done
   fi
 }

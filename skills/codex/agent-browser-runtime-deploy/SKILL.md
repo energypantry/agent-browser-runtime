@@ -9,7 +9,8 @@ Use this skill when asked to install, run, repair, or verify Agent Browser Runti
 
 ## Requirements
 
-- Docker with Compose v2
+- **OrbStack** on macOS (`brew install --cask orbstack`, Compose v2 included — replaces Docker Desktop for lower memory and faster startup) or Docker Engine + Compose v2 on Linux
+- On macOS, if the repo lives under `~/Desktop` or `~/Documents`, grant **OrbStack** folder access in *System Settings → Privacy & Security → Files & Folders* so bind mounts do not block
 - Node.js 20+ on the host for the CLI and syntax checks
 - Python 3 for smoke-test JSON validation
 - Ports available on loopback: `17890` broker, `19223` CDP proxy, `16080` noVNC
@@ -19,6 +20,7 @@ Use this skill when asked to install, run, repair, or verify Agent Browser Runti
 From the Agent Browser Runtime repository root:
 
 ```bash
+orbctl start && docker context use orbstack   # macOS (OrbStack)
 cp .env.example .env
 docker compose up --build -d
 ./scripts/smoke-test.sh
@@ -78,8 +80,10 @@ Default mode is `trusted-real-browser`. Set `BRS_STEALTH_MODE=legacy-js` only fo
 
 ## Repair Loop
 
-1. `docker compose ps`
-2. `./cli/brs.js status`
-3. If broker is up but `extensionConnected` is false, restart with `docker compose up --build -d`.
-4. If ports are occupied, change `BROKER_HOST_PORT`, `CDP_HOST_PORT`, or `NOVNC_HOST_PORT` in `.env`.
-5. If profile state is corrupt, stop the stack, back up or remove `runtime/profile/`, then start again.
+1. `orbctl status && docker context use orbstack` (macOS)
+2. `docker compose ps`
+3. `./cli/brs.js status`
+4. If bind mounts hang on macOS, verify **OrbStack** has **Desktop / Files & Folders** permission in *System Settings → Privacy & Security*.
+5. If broker is up but `extensionConnected` is false, restart with `docker compose up --build -d`.
+6. If ports are occupied, change `BROKER_HOST_PORT`, `CDP_HOST_PORT`, or `NOVNC_HOST_PORT` in `.env`.
+7. If profile state is corrupt, stop the stack, back up or remove `runtime/profile/`, then start again.

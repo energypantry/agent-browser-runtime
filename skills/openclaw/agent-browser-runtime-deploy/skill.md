@@ -2,18 +2,19 @@
 slug: agent-browser-runtime-deploy
 display_name: Agent Browser Runtime Deploy
 version: 1.0.0
-tags: [browser, runtime, deployment, docker, chrome, novnc]
+tags: [browser, runtime, deployment, orbstack, compose, chrome, novnc]
 ---
 
 # Agent Browser Runtime Deploy
 
 ## Description
 
-Deploy and verify Agent Browser Runtime locally for agents that need a compose-managed real Chrome runtime.
+Deploy and verify Agent Browser Runtime locally on **OrbStack** (macOS) or Linux Compose v2 for agents that need a compose-managed real Chrome runtime.
 
 ## Requirements
 
-- Docker with Compose v2
+- **OrbStack** on macOS (`brew install --cask orbstack`, Compose v2 built in) or Docker Engine + Compose v2 on Linux
+- On macOS, grant **OrbStack** **Desktop / Files & Folders** access in *System Settings → Privacy & Security* if the repo is under `~/Desktop` or `~/Documents`
 - Node.js 20+ on the host for the CLI and syntax checks
 - Python 3 for smoke-test JSON validation
 - Ports available on loopback: `17890`, `19223`, `16080`
@@ -23,6 +24,7 @@ Deploy and verify Agent Browser Runtime locally for agents that need a compose-m
 From the repository root:
 
 ```bash
+orbctl start && docker context use orbstack   # macOS (OrbStack)
 cp .env.example .env
 docker compose up --build -d
 ./scripts/smoke-test.sh
@@ -55,8 +57,10 @@ The default browser identity preset is `BRS_RUNTIME_PRESET=trusted-real-browser`
 
 ## Repair Loop
 
-1. `docker compose ps`
-2. `./cli/brs.js status`
-3. If broker is up but `extensionConnected` is false, restart with `docker compose up --build -d`.
-4. If ports are occupied, change `BROKER_HOST_PORT`, `CDP_HOST_PORT`, or `NOVNC_HOST_PORT` in `.env`.
-5. If profile state is corrupt, stop the stack, back up or remove `runtime/profile/`, then start again.
+1. `orbctl status && docker context use orbstack` (macOS)
+2. `docker compose ps`
+3. `./cli/brs.js status`
+4. If bind mounts hang on macOS, ensure **OrbStack** has **Files & Folders** permission in *System Settings → Privacy & Security*.
+5. If broker is up but `extensionConnected` is false, restart with `docker compose up --build -d`.
+6. If ports are occupied, change `BROKER_HOST_PORT`, `CDP_HOST_PORT`, or `NOVNC_HOST_PORT` in `.env`.
+7. If profile state is corrupt, stop the stack, back up or remove `runtime/profile/`, then start again.

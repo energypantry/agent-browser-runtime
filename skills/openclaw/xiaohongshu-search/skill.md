@@ -24,7 +24,7 @@ breaking news, technical docs, or papers — those belong to general web search.
 
 ## Prerequisites
 
-- Agent Browser Runtime stack running from the repo root (`docker compose up -d`),
+- Agent Browser Runtime stack running on **OrbStack** (or Compose v2) from the repo root (`orbctl start && docker compose up -d`),
   extension connected (`brs status` shows `"extensionConnected": true`).
 - A persistent Chrome profile that is **logged in to xiaohongshu.com** (log in once via noVNC).
 - Python 3 (used only for pretty-printing JSON).

@@ -19,20 +19,27 @@ Agent Browser Runtime is open source under the Apache License 2.0. See [LICENSE]
 ## What is included
 
 - Broker: Node/Fastify HTTP + WebSocket control plane for leases, jobs, artifacts, pacing, and state.
-- Browser runtime: Chromium/Chrome in Docker with CDP, Xvfb, x11vnc, noVNC, and a persistent profile mount.
+- Browser runtime: Chromium/Chrome in a lightweight OrbStack-managed container (or Linux Compose v2) with CDP, Xvfb, x11vnc, noVNC, and a persistent profile mount.
 - TLS gateway: local HTTP proxy service wired into Chromium at launch time, with gateway health/stats surfaced by the broker.
 - Companion extension: Chrome extension that owns real tabs, real Tab Groups, debugger/CDP calls, screenshots, HTML capture, session probes, humanized primitives, and real UI action primitives.
 - CLI: `./cli/brs.js` for status, fetch, session probes, extractor jobs, artifacts, and leases.
 - Skills: Codex and OpenClaw compatible skill folders under `skills/`.
 - Examples: generic extractors plus public platform extractor examples. Private/internal extractors are intentionally out of tree.
 
-## Quick start
+## Quick start (OrbStack)
+
+On macOS, **OrbStack** is the standard container runtime (fast startup, dynamic memory reclamation, and native VirtioFS/FUSE mounts without Docker Desktop VM bloat):
 
 ```bash
+brew install --cask orbstack
+orbctl start
+docker context use orbstack
 cp .env.example .env
 docker compose up --build -d
 ./scripts/smoke-test.sh
 ```
+
+> **macOS folder permissions:** If the repository lives under `~/Desktop` or `~/Documents`, approve the macOS **Files & Folders / Desktop Folder** prompt for **OrbStack** on first run (System Settings → Privacy & Security → Files & Folders → OrbStack) so container bind mounts (`./data`, `./artifacts`, `./runtime/profile`, `./extractors`, `./extension`) do not block.
 
 To enable a mounted `fingerprint-chromium` binary, set `BRS_FINGERPRINT_CHROMIUM_HOST_PATH` to a host directory containing `chrome-wrapper` or `chrome`, then start with the overlay:
 

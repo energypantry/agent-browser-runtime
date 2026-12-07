@@ -75,6 +75,16 @@ require_cmd docker
 require_cmd node
 require_cmd python3
 
+ensure_orbstack_or_daemon() {
+  if command -v orbctl >/dev/null 2>&1; then
+    orbctl start >/dev/null 2>&1 || true
+    docker context use orbstack >/dev/null 2>&1 || true
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    fail "container runtime is not ready (run 'orbctl start' on macOS or start the Docker daemon on Linux)"
+  fi
+}
+
 FETCH_JSON="/tmp/brs-smoke-fetch-${TASK_PREFIX}.json"
 PROBE_JSON="/tmp/brs-smoke-probe-${TASK_PREFIX}.json"
 EXTRACT_JSON="/tmp/brs-smoke-extract-${TASK_PREFIX}.json"
@@ -99,6 +109,7 @@ node --check extractors/example.extract.js >/dev/null
 node --check extractors/failing.extract.js >/dev/null
 
 log "compose config"
+ensure_orbstack_or_daemon
 docker compose config >/tmp/agent-browser-runtime-compose-config.txt
 
 log "compose up --build -d"
