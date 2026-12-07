@@ -228,6 +228,7 @@ Default host CDP port is `19223` to avoid conflicts with other local browser ser
 ## Operator APIs
 
 ```bash
+./cli/brs.js diagnose --days 7
 ./cli/brs.js jobs
 ./cli/brs.js job <jobId>
 ./cli/brs.js artifacts --leaseId <leaseId>

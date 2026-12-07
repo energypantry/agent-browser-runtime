@@ -12,6 +12,14 @@ Returns broker liveness, CDP endpoint, and `extensionConnected`.
 
 Returns runtime endpoints, extension connectivity, active leases, owned tabs, humanization defaults, platform pacing policy, browser identity mode, selected browser runtime binary, sanitized extension-loaded runtime config, and optional TLS gateway health/stats. `stealth.tlsGateway.active` is true only when a TLS gateway proxy is enabled, configured, and not overridden by `BROWSER_PROXY_SERVER`.
 
+### `GET /diagnostics?days=7&limit=15&eventsLimit=25&kind=&level=`
+
+Returns aggregated usage and error telemetry from the SQLite `runtime_events` log (`eventsByKind`, `topErrors`, `rpcLatency`, `leasesByStatus`, `expiredLeasesByAgent`, `jobsByExtractor`, `recentFailedJobs`, and `recentEvents`).
+
+### `POST /diagnostics/cleanup`
+
+Dry-run by default (`olderThanDays: 30`, `dryRun: true`). Prunes historical `runtime_events` entries when `dryRun=false`.
+
 ## Leases & Agent Sessions
 
 ### `GET /agents/:agentId/session`
@@ -49,6 +57,9 @@ List recent leases.
 Release a lease. By default the broker asks the extension to close owned tabs and marks them closed in SQLite.
 
 ## Tabs / Artifacts
+
+All `/tabs/:tabId/*` routes strictly validate that `:tabId` is a positive integer, returning HTTP `400` with `{ "ok": false, "error": "INVALID_TAB_ID" }` otherwise.
+`/tabs/:tabId/ui/*` actions (`move`, `click`, `type`, `press`, `scroll`, `wait-for`, `upload-file`) traverse `document`, open `shadowRoot` trees, and accessible same-origin `iframe`/`frame` documents; when a selector/target is missing, the broker returns HTTP `422` with `{ "ok": false, "error": "UI_TARGET_NOT_FOUND", "details": { "sampleControls": [...] } }`.
 
 ### `GET /artifacts?leaseId=&kind=&limit=`
 

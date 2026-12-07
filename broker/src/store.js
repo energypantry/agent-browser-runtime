@@ -72,6 +72,22 @@ export class Store {
         created_at TEXT NOT NULL,
         FOREIGN KEY (job_id) REFERENCES jobs(id)
       );
+      CREATE TABLE IF NOT EXISTS runtime_events (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        level TEXT NOT NULL,
+        route TEXT,
+        rpc_method TEXT,
+        error_code TEXT,
+        message TEXT,
+        agent_id TEXT,
+        lease_id TEXT,
+        tab_id INTEGER,
+        domain TEXT,
+        duration_ms INTEGER,
+        meta TEXT,
+        created_at TEXT NOT NULL
+      );
     `);
     this.#migrate();
   }
@@ -89,6 +105,8 @@ export class Store {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_leases_agent_status ON leases(agent_id, status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_tabs_lease_status ON tabs(lease_id, status, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_runtime_events_created ON runtime_events(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_runtime_events_kind ON runtime_events(kind, created_at DESC);
     `);
   }
 
@@ -317,6 +335,117 @@ export class Store {
   listJobLogs(jobId) {
     return this.db.prepare('SELECT * FROM job_logs WHERE job_id = ? ORDER BY created_at ASC').all(jobId).map(mapJobLog);
   }
+
+  addRuntimeEvent(event) {
+    this.db.prepare(`INSERT INTO runtime_events
+      (id, kind, level, route, rpc_method, error_code, message, agent_id, lease_id, tab_id, domain, duration_ms, meta, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        event.id,
+        event.kind,
+        event.level || 'info',
+        event.route ?? null,
+        event.rpcMethod ?? null,
+        event.errorCode ?? null,
+        event.message ? String(event.message).slice(0, 500) : null,
+        event.agentId ?? null,
+        event.leaseId ?? null,
+        event.tabId ?? null,
+        event.domain ?? null,
+        event.durationMs ?? null,
+        event.meta == null ? null : JSON.stringify(event.meta),
+        event.createdAt || new Date().toISOString(),
+      );
+  }
+
+  listRuntimeEvents({ sinceIso = null, kind = null, level = null, limit = 100 } = {}) {
+    const where = [];
+    const args = [];
+    if (sinceIso) { where.push('created_at >= ?'); args.push(sinceIso); }
+    if (kind) { where.push('kind = ?'); args.push(kind); }
+    if (level) { where.push('level = ?'); args.push(level); }
+    const sql = `SELECT * FROM runtime_events ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT ?`;
+    const capped = Math.max(1, Math.min(500, Number(limit) || 100));
+    return this.db.prepare(sql).all(...args, capped).map(mapRuntimeEvent);
+  }
+
+  cleanupRuntimeEvents({ beforeIso } = {}) {
+    if (!beforeIso) return { deleted: 0 };
+    const countRow = this.db.prepare('SELECT count(*) as c FROM runtime_events WHERE created_at < ?').get(beforeIso);
+    const deleted = Number(countRow?.c || 0);
+    if (deleted > 0) this.db.prepare('DELETE FROM runtime_events WHERE created_at < ?').run(beforeIso);
+    return { deleted };
+  }
+
+  diagnosticsSummary({ sinceIso, limit = 15 } = {}) {
+    const capped = Math.max(1, Math.min(100, Number(limit) || 15));
+    const eventsByKind = this.db.prepare(
+      'SELECT kind, level, count(*) as count FROM runtime_events WHERE created_at >= ? GROUP BY kind, level ORDER BY count DESC',
+    ).all(sinceIso);
+
+    const topErrors = this.db.prepare(`
+      SELECT kind, route, rpc_method as rpcMethod, error_code as errorCode, message,
+             count(*) as count, max(created_at) as lastSeen
+      FROM runtime_events
+      WHERE created_at >= ? AND level IN ('warn', 'error')
+      GROUP BY kind, route, rpc_method, error_code, message
+      ORDER BY count DESC, lastSeen DESC
+      LIMIT ?
+    `).all(sinceIso, capped);
+
+    const rpcLatency = this.db.prepare(`
+      SELECT rpc_method as rpcMethod,
+             count(*) as samples,
+             round(avg(duration_ms), 1) as avgDurationMs,
+             max(duration_ms) as maxDurationMs,
+             sum(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) as errorCount
+      FROM runtime_events
+      WHERE created_at >= ? AND rpc_method IS NOT NULL
+      GROUP BY rpc_method
+      ORDER BY errorCount DESC, maxDurationMs DESC
+      LIMIT ?
+    `).all(sinceIso, capped);
+
+    const leasesByStatus = this.db.prepare(
+      'SELECT status, count(*) as count FROM leases WHERE created_at >= ? GROUP BY status ORDER BY count DESC',
+    ).all(sinceIso);
+
+    const expiredLeasesByAgent = this.db.prepare(`
+      SELECT agent_id as agentId, count(*) as count
+      FROM leases
+      WHERE created_at >= ? AND status = 'expired'
+      GROUP BY agent_id
+      ORDER BY count DESC
+      LIMIT ?
+    `).all(sinceIso, capped);
+
+    const jobsByExtractor = this.db.prepare(`
+      SELECT extractor, status, count(*) as count
+      FROM jobs
+      WHERE created_at >= ?
+      GROUP BY extractor, status
+      ORDER BY count DESC
+      LIMIT ?
+    `).all(sinceIso, capped);
+
+    const recentFailedJobs = this.db.prepare(`
+      SELECT id, agent_id as agentId, extractor, attempts, error, created_at as createdAt
+      FROM jobs
+      WHERE created_at >= ? AND status != 'success'
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(sinceIso, capped);
+
+    return {
+      eventsByKind,
+      topErrors,
+      rpcLatency,
+      leasesByStatus,
+      expiredLeasesByAgent,
+      jobsByExtractor,
+      recentFailedJobs,
+    };
+  }
 }
 
 function mapLease(row) {
@@ -396,6 +525,25 @@ function mapJobLog(row) {
     level: row.level,
     event: row.event,
     data: row.data ? JSON.parse(row.data) : null,
+    createdAt: row.created_at,
+  };
+}
+
+function mapRuntimeEvent(row) {
+  return {
+    id: row.id,
+    kind: row.kind,
+    level: row.level,
+    route: row.route,
+    rpcMethod: row.rpc_method,
+    errorCode: row.error_code,
+    message: row.message,
+    agentId: row.agent_id,
+    leaseId: row.lease_id,
+    tabId: row.tab_id,
+    domain: row.domain,
+    durationMs: row.duration_ms,
+    meta: row.meta ? JSON.parse(row.meta) : null,
     createdAt: row.created_at,
   };
 }

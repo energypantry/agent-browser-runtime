@@ -15,6 +15,16 @@ async function main() {
     return help();
   }
   if (cmd === 'status') return print(await api('GET', '/status'));
+  if (cmd === 'diagnose') {
+    const options = parseOptions(args);
+    if (options.cleanup === true || options.cleanup === 'true') {
+      const cleanupBody = {};
+      if (options.olderThanDays != null) cleanupBody.olderThanDays = options.olderThanDays;
+      if (options.dryRun != null) cleanupBody.dryRun = options.dryRun;
+      return print(await api('POST', '/diagnostics/cleanup', cleanupBody));
+    }
+    return print(await api('GET', `/diagnostics${queryString(options)}`));
+  }
   if (cmd === 'tab-audit' || cmd === 'tabs-audit' || cmd === 'audit-tabs') return print(await api('GET', '/tab-audit'));
   if (cmd === 'tab-reconcile' || cmd === 'reconcile-tabs') return print(await api('POST', '/tab-audit/reconcile', {}));
   if (cmd === 'health') return print(await api('GET', '/health'));
@@ -568,6 +578,7 @@ function help() {
     '',
     'Usage:',
     '  brs status',
+    '  brs diagnose [--days 7] [--limit 15] [--events-limit 25] [--kind rpc_error] [--level warn] [--cleanup --older-than-days 30 --dry-run]',
     '  brs health',
     '  brs session [--agent <agentId>]',
     '  brs tab-audit',

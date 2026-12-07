@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildBrokerApp } from '../src/server.js';
+import { Store } from '../src/store.js';
 
 class MockExtensionBridge {
   constructor() {
@@ -13,6 +14,7 @@ class MockExtensionBridge {
     this.nextGroupId = 5000;
     this.tabs = new Map();
     this.calls = [];
+    this.delayByMethod = new Map();
   }
 
   onEvent(handler) {
@@ -30,6 +32,10 @@ class MockExtensionBridge {
 
   async call(method, params = {}) {
     this.calls.push({ method, params });
+    const extraDelayMs = this.delayByMethod.get(method) || 0;
+    if (extraDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, extraDelayMs));
+    }
     if (method === 'tabs.create') {
       await new Promise((r) => setTimeout(r, 15));
       const id = ++this.nextTabId;
@@ -108,7 +114,21 @@ class MockExtensionBridge {
       return { ok: true };
     }
     if (method.startsWith('ui.')) {
-      return { ok: true, action: method.slice(3) };
+      if (params?.selector === '.missing-target') {
+        const err = new Error(`UI target not found for ${params.selector}`);
+        err.code = 'UI_TARGET_NOT_FOUND';
+        err.details = {
+          selector: params.selector,
+          diagnostics: {
+            url: this.tabs.get(Number(params.tabId))?.url || 'https://example.com',
+            iframeCount: 1,
+            shadowHostCount: 1,
+            sampleControls: [{ tag: 'BUTTON', id: 'submit-btn', text: 'Submit' }],
+          },
+        };
+        throw err;
+      }
+      return { ok: true, action: method.slice(3), timing: { queueWaitMs: 1, activateWaitMs: 2, actionMs: 5, totalMs: 8 } };
     }
     if (method === 'runtime.config') {
       return { config: { stealth: { mode: 'trusted-real-browser', enabled: false } } };
@@ -120,9 +140,10 @@ class MockExtensionBridge {
 async function createTestHarness(overrides = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'brs-test-'));
   const extension = new MockExtensionBridge();
+  const store = overrides.store || new Store(join(workDir, 'leases.sqlite'));
   const app = await buildBrokerApp({
     logger: false,
-    leaseDbPath: join(workDir, 'leases.sqlite'),
+    store,
     artifactsDir: join(workDir, 'artifacts'),
     extractorsDir: resolve(new URL('../../extractors', import.meta.url).pathname),
     extension,
@@ -133,6 +154,7 @@ async function createTestHarness(overrides = {}) {
   return {
     app,
     extension,
+    store,
     cleanup: async () => {
       await app.close();
       await rm(workDir, { recursive: true, force: true });
@@ -312,4 +334,121 @@ test('extension avoids background focus-stealing in humanize and avoids document
   assert.match(extensionSource, /function withForegroundTab\(/, 'extension must coordinate short foreground bursts');
   assert.match(extensionSource, /ensureAnchorBeforeClosing/, 'extension must keep an anchor tab before closing last window tab');
   assert.match(extensionSource, /injectImmediately:\s*true/, 'uploadFile executeScript must not block on document_idle');
+  assert.match(extensionSource, /function isTransientFrameError\(/, 'extension must detect transient frame errors');
+  assert.match(extensionSource, /function isRestrictedOrErrorTabUrl\(/, 'extension must skip restricted or error pages during humanize');
+  assert.match(extensionSource, /el\.shadowRoot/, 'resolveUiTarget must traverse open shadowRoot trees');
+  assert.match(extensionSource, /contentDocument/, 'resolveUiTarget must traverse accessible same-origin iframes');
+});
+
+test('validates numeric tabId strictly across tab and UI routes', async () => {
+  const { app, extension, cleanup } = await createTestHarness();
+  try {
+    const checks = [
+      { method: 'POST', url: '/tabs/--lease-id/screenshot', payload: {} },
+      { method: 'POST', url: '/tabs/abc/navigate', payload: { url: 'https://example.com' } },
+      { method: 'POST', url: '/tabs/0/fetch-page', payload: { url: 'https://example.com' } },
+      { method: 'POST', url: '/tabs/-5/html', payload: {} },
+      { method: 'DELETE', url: '/tabs/not-a-number' },
+      { method: 'POST', url: '/tabs/--lease-id/ui/click', payload: { selector: 'button' } },
+    ];
+    for (const check of checks) {
+      const res = await app.inject({
+        method: check.method,
+        url: check.url,
+        ...(check.payload ? { payload: check.payload } : {}),
+      });
+      assert.equal(res.statusCode, 400, `${check.method} ${check.url} must reject non-numeric tabId with 400`);
+      const body = res.json();
+      assert.equal(body.error, 'INVALID_TAB_ID');
+    }
+    assert.equal(extension.calls.length, 0, 'invalid tabId requests must fail before invoking extension RPC');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('records diagnostics for 422 UI_TARGET_NOT_FOUND, slow RPCs, and supports diagnostics cleanup', async () => {
+  const { app, extension, store, cleanup } = await createTestHarness({
+    slowRpcThresholdMs: 25,
+    defaultLeaseIdleTtlMs: 50,
+  });
+  try {
+    extension.delayByMethod.set('tabs.navigate', 40);
+
+    const leaseRes = await app.inject({
+      method: 'POST',
+      url: '/leases',
+      payload: { agentId: 'diag-agent', taskId: 'diag', domain: 'example.com', idleTtlMs: 50 },
+    });
+    assert.equal(leaseRes.statusCode, 200);
+    const lease = leaseRes.json();
+
+    const tabRes = await app.inject({
+      method: 'POST',
+      url: `/leases/${lease.id}/tabs`,
+      payload: { url: 'https://example.com/app' },
+    });
+    assert.equal(tabRes.statusCode, 200);
+    const tabId = tabRes.json().tab.id;
+
+    // Trigger a slow RPC
+    const navRes = await app.inject({
+      method: 'POST',
+      url: `/tabs/${tabId}/navigate`,
+      payload: { url: 'https://example.com/slow' },
+    });
+    assert.equal(navRes.statusCode, 200);
+
+    // Trigger 422 UI_TARGET_NOT_FOUND with structured details
+    const clickRes = await app.inject({
+      method: 'POST',
+      url: `/tabs/${tabId}/ui/click`,
+      payload: { selector: '.missing-target' },
+    });
+    assert.equal(clickRes.statusCode, 422);
+    const clickBody = clickRes.json();
+    assert.equal(clickBody.error, 'UI_TARGET_NOT_FOUND');
+    assert.ok(Array.isArray(clickBody.details?.diagnostics?.sampleControls), '422 response must surface sampleControls diagnostics');
+
+    // Trigger idle expiry telemetry
+    await new Promise((r) => setTimeout(r, 75));
+    await app.sweepExpiredLeases('test-diag');
+
+    const diagRes = await app.inject({ method: 'GET', url: '/diagnostics?days=7&eventsLimit=20' });
+    assert.equal(diagRes.statusCode, 200);
+    const diag = diagRes.json();
+    assert.equal(diag.ok, true);
+
+    const byKind = new Map(diag.summary.eventsByKind.map((row) => [row.kind, row.count]));
+    assert.ok((byKind.get('rpc_slow') || 0) >= 1, 'diagnostics must capture slow RPCs');
+    assert.ok((byKind.get('rpc_error') || 0) >= 1, 'diagnostics must capture RPC errors');
+    assert.ok((byKind.get('lease_idle_expired') || 0) >= 1, 'diagnostics must capture idle expirations');
+
+    // Insert an old historical event (45 days old) and verify dry-run + actual cleanup
+    store.addRuntimeEvent({
+      id: 'evt_old_1',
+      createdAt: new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString(),
+      kind: 'rpc_error',
+      level: 'error',
+      message: 'Historical error',
+    });
+    const dryRes = await app.inject({
+      method: 'POST',
+      url: '/diagnostics/cleanup',
+      payload: { olderThanDays: 30, dryRun: true },
+    });
+    assert.equal(dryRes.statusCode, 200);
+    assert.equal(dryRes.json().candidates, 1);
+    assert.equal(dryRes.json().deleted, 0);
+
+    const cleanRes = await app.inject({
+      method: 'POST',
+      url: '/diagnostics/cleanup',
+      payload: { olderThanDays: 30, dryRun: false },
+    });
+    assert.equal(cleanRes.statusCode, 200);
+    assert.equal(cleanRes.json().deleted, 1);
+  } finally {
+    await cleanup();
+  }
 });

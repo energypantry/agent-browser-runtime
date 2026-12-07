@@ -95,7 +95,12 @@ export class ExtensionRpc {
       const pending = this.pending.get(msg.id);
       this.pending.delete(msg.id);
       clearTimeout(pending.timeout);
-      if (msg.error) pending.reject(Object.assign(new Error(msg.error.message || 'Extension RPC error'), { code: msg.error.code || 'EXTENSION_RPC_ERROR' }));
+      if (msg.error) {
+        pending.reject(Object.assign(new Error(msg.error.message || 'Extension RPC error'), {
+          code: msg.error.code || 'EXTENSION_RPC_ERROR',
+          details: msg.error.data ?? null,
+        }));
+      }
       else pending.resolve(msg.result);
       return;
     }

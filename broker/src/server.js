@@ -21,6 +21,7 @@ export async function buildBrokerApp(options = {}) {
   const defaultHandoffIdleTtlMs = readNonNegativeNumber(options.defaultHandoffIdleTtlMs ?? process.env.BRS_HANDOFF_IDLE_TTL_MS, 15 * 60 * 1000);
   const defaultMaxTabsPerLease = readPositiveNumber(options.defaultMaxTabsPerLease ?? process.env.BRS_MAX_TABS_PER_LEASE, 2);
   const sweepIntervalMs = readNonNegativeNumber(options.sweepIntervalMs ?? process.env.BRS_LEASE_SWEEP_INTERVAL_MS, 15000);
+  const slowRpcThresholdMs = readPositiveNumber(options.slowRpcThresholdMs ?? process.env.BRS_SLOW_RPC_MS, 5000);
 
   const app = Fastify({ logger: options.logger ?? true, bodyLimit });
   await app.register(websocket);
@@ -31,6 +32,120 @@ export async function buildBrokerApp(options = {}) {
   const leaseLocks = new Map();
   const agentLocks = new Map();
   let sweepInFlight = null;
+
+  function recordEvent(event) {
+    try {
+      store.addRuntimeEvent({
+        id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        createdAt: new Date().toISOString(),
+        ...event,
+      });
+    } catch (err) {
+      app.log.warn({ err, kind: event?.kind }, 'failed to persist runtime event');
+    }
+  }
+
+  async function callExtension(method, params = {}, callOptions = {}, ctx = {}) {
+    const startedAt = Date.now();
+    const tabId = params?.tabId != null && Number.isFinite(Number(params.tabId)) ? Number(params.tabId) : (ctx.tabId ?? null);
+    const trackedTab = tabId != null ? (() => { try { return store.getTab(tabId); } catch { return null; } })() : null;
+    const leaseId = ctx.leaseId || trackedTab?.leaseId || null;
+    const lease = leaseId ? (() => { try { return store.getLease(leaseId); } catch { return null; } })() : null;
+
+    try {
+      const result = await extension.call(method, params, callOptions);
+      const durationMs = Date.now() - startedAt;
+      if (durationMs >= slowRpcThresholdMs) {
+        recordEvent({
+          kind: 'rpc_slow',
+          level: 'warn',
+          route: ctx.route || null,
+          rpcMethod: method,
+          message: `Slow extension RPC (${durationMs}ms)`,
+          agentId: ctx.agentId || lease?.agentId || null,
+          leaseId,
+          tabId,
+          domain: ctx.domain || lease?.domain || inferDomain(params?.url || trackedTab?.url) || null,
+          durationMs,
+          meta: result?.timing ? { timing: result.timing } : null,
+        });
+      }
+      return result;
+    } catch (error) {
+      const durationMs = Date.now() - startedAt;
+      if (!ctx.ignoreError) {
+        recordEvent({
+          kind: 'rpc_error',
+          level: 'error',
+          route: ctx.route || null,
+          rpcMethod: method,
+          errorCode: error?.code != null ? String(error.code) : 'EXTENSION_RPC_ERROR',
+          message: error?.message || String(error),
+          agentId: ctx.agentId || lease?.agentId || null,
+          leaseId,
+          tabId,
+          domain: ctx.domain || lease?.domain || inferDomain(params?.url || trackedTab?.url) || null,
+          durationMs,
+          meta: error?.details ? { details: error.details } : null,
+        });
+      }
+      throw error;
+    }
+  }
+
+  function requireTabId(request, reply) {
+    const raw = request.params?.tabId;
+    const text = String(raw ?? '').trim();
+    const tabId = /^\d+$/.test(text) ? Number(text) : NaN;
+    if (!Number.isSafeInteger(tabId) || tabId <= 0) {
+      const route = request.routeOptions?.url || request.url?.split('?')[0] || null;
+      recordEvent({
+        kind: 'route_error',
+        level: 'warn',
+        route,
+        errorCode: 'INVALID_TAB_ID',
+        message: `Invalid tabId: ${text.slice(0, 64)}`,
+      });
+      reply.code(400).send({ ok: false, error: 'INVALID_TAB_ID', received: text });
+      return null;
+    }
+    return tabId;
+  }
+
+  app.setErrorHandler((error, request, reply) => {
+    const route = request.routeOptions?.url || request.url?.split('?')[0] || null;
+    const statusCode = Number(error?.statusCode) || (error?.code === 'UI_TARGET_NOT_FOUND' ? 422 : 500);
+    const errorCode = error?.code != null ? String(error.code) : 'INTERNAL_ERROR';
+    const rawTabId = request.params?.tabId;
+    const tabId = rawTabId != null && /^\d+$/.test(String(rawTabId)) ? Number(rawTabId) : null;
+    const tracked = tabId != null ? (() => { try { return store.getTab(tabId); } catch { return null; } })() : null;
+    const leaseId = request.body?.leaseId || tracked?.leaseId || null;
+    const lease = leaseId ? (() => { try { return store.getLease(leaseId); } catch { return null; } })() : null;
+
+    if (errorCode !== 'EXTENSION_RPC_ERROR' && errorCode !== 'EXTENSION_RPC_TIMEOUT' && errorCode !== 'UI_TARGET_NOT_FOUND') {
+      recordEvent({
+        kind: 'route_error',
+        level: statusCode >= 500 ? 'error' : 'warn',
+        route,
+        errorCode,
+        message: error?.message || String(error),
+        agentId: request.body?.agentId || lease?.agentId || null,
+        leaseId,
+        tabId,
+        domain: lease?.domain || inferDomain(request.body?.url || tracked?.url) || null,
+        meta: error?.details ? { details: error.details } : null,
+      });
+    }
+    app.log.error({ err: error, route, statusCode, errorCode }, error?.message || 'request error');
+    return reply.code(statusCode).send({
+      ok: false,
+      statusCode,
+      error: errorCode,
+      code: errorCode,
+      message: error?.message || String(error),
+      ...(error?.details ? { details: error.details } : {}),
+    });
+  });
 
   function withKeyedLock(map, key, fn) {
     const lockKey = String(key || '__default__');
@@ -126,6 +241,38 @@ export async function buildBrokerApp(options = {}) {
     return {
       ...(await runtimeStatus()),
     };
+  });
+
+  app.get('/diagnostics', async (request) => {
+    const windowDays = readPositiveNumber(request.query?.days, 7);
+    const limit = readPositiveNumber(request.query?.limit, 15);
+    const eventsLimit = readPositiveNumber(request.query?.eventsLimit, 25);
+    const since = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
+    return {
+      ok: true,
+      windowDays,
+      since,
+      summary: store.diagnosticsSummary({ sinceIso: since, limit }),
+      recentEvents: store.listRuntimeEvents({
+        sinceIso: since,
+        kind: request.query?.kind || null,
+        level: request.query?.level || null,
+        limit: eventsLimit,
+      }),
+    };
+  });
+
+  app.post('/diagnostics/cleanup', async (request) => {
+    const body = request.body || {};
+    const olderThanDays = readPositiveNumber(body.olderThanDays, 30);
+    const before = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000).toISOString();
+    const dryRun = body.dryRun !== false;
+    if (dryRun) {
+      const allOlder = store.listRuntimeEvents({ limit: 500 }).filter((evt) => evt.createdAt < before);
+      return { ok: true, dryRun: true, before, candidates: allOlder.length, deleted: 0 };
+    }
+    const result = store.cleanupRuntimeEvents({ beforeIso: before });
+    return { ok: true, dryRun: false, before, deleted: result.deleted };
   });
 
   app.get('/tab-audit', async () => ({
@@ -357,12 +504,14 @@ export async function buildBrokerApp(options = {}) {
     return openOrReuseLeaseTab(lease.id, body);
   });
 
-  app.post('/tabs/:tabId/navigate', async (request) => {
-    const tabId = Number(request.params.tabId);
+  app.post('/tabs/:tabId/navigate', async (request, reply) => {
+    const tabId = requireTabId(request, reply);
+    if (tabId == null) return reply;
     const body = request.body || {};
+    if (!body.url) return reply.code(400).send({ ok: false, error: 'url is required' });
     const trackedTab = store.getTab(tabId);
     const lease = trackedTab?.leaseId ? store.getLease(trackedTab.leaseId) : null;
-    const result = await extension.call('tabs.navigate', {
+    const result = await callExtension('tabs.navigate', {
       tabId,
       url: String(body.url),
       groupId: lease?.chromeGroupId ?? undefined,
@@ -370,7 +519,7 @@ export async function buildBrokerApp(options = {}) {
       groupColor: lease?.color ?? undefined,
       active: Boolean(body.active),
       waitUntilCompleteMs: readPositiveNumber(body.waitUntilCompleteMs, 15000),
-    }, { timeoutMs: readPositiveNumber(body.timeoutMs, 45000) });
+    }, { timeoutMs: readPositiveNumber(body.timeoutMs, 45000) }, { route: '/tabs/:tabId/navigate', leaseId: lease?.id });
     if (lease && result.chromeGroupId != null && result.chromeGroupId >= 0 && result.chromeGroupId !== lease.chromeGroupId) {
       store.updateLeaseGroup(lease.id, result.chromeGroupId);
     }
@@ -381,7 +530,8 @@ export async function buildBrokerApp(options = {}) {
   });
 
   app.post('/tabs/:tabId/fetch-page', async (request, reply) => {
-    const tabId = Number(request.params.tabId);
+    const tabId = requireTabId(request, reply);
+    if (tabId == null) return reply;
     const body = request.body || {};
     if (!body.url) return reply.code(400).send({ ok: false, error: 'url is required' });
 
@@ -392,7 +542,7 @@ export async function buildBrokerApp(options = {}) {
     }
 
     const lease = store.getLease(trackedTab.leaseId);
-    const result = await extension.call('tabs.navigate', {
+    const result = await callExtension('tabs.navigate', {
       tabId,
       url: String(body.url),
       groupId: lease?.chromeGroupId ?? undefined,
@@ -400,7 +550,7 @@ export async function buildBrokerApp(options = {}) {
       groupColor: lease?.color ?? undefined,
       active: Boolean(body.active),
       waitUntilCompleteMs: readPositiveNumber(body.waitUntilCompleteMs, 15000),
-    }, { timeoutMs: readPositiveNumber(body.timeoutMs, 60000) });
+    }, { timeoutMs: readPositiveNumber(body.timeoutMs, 60000) }, { route: '/tabs/:tabId/fetch-page', leaseId: lease?.id });
     if (lease && result.chromeGroupId != null && result.chromeGroupId >= 0 && result.chromeGroupId !== lease.chromeGroupId) {
       store.updateLeaseGroup(lease.id, result.chromeGroupId);
     }
@@ -408,72 +558,78 @@ export async function buildBrokerApp(options = {}) {
     if (lease) store.touchLease(lease.id, { ttlMs: defaultLeaseTtlMs });
 
     await humanizeTab(tabId, body, 'navigate');
-    const htmlResult = await extension.call('page.html', { tabId }, { timeoutMs: readPositiveNumber(body.htmlTimeoutMs, 30000) });
+    const htmlResult = await callExtension('page.html', { tabId }, { timeoutMs: readPositiveNumber(body.htmlTimeoutMs, 30000) }, { route: '/tabs/:tabId/fetch-page', leaseId: lease?.id });
     const artifacts = [await writeArtifact({ leaseId: trackedTab.leaseId, tabId, kind: 'html', ext: 'html', mimeType: 'text/html', data: htmlResult.html || '' })];
     if (body.screenshot !== false) {
       await humanizeTab(tabId, body, 'before-screenshot');
-      const shot = await extension.call('screenshot.capture', {
+      const shot = await callExtension('screenshot.capture', {
         tabId,
         fullPage: Boolean(body.fullPage),
         format: body.format || 'jpeg',
         quality: readPositiveNumber(body.quality, 80),
-      }, { timeoutMs: readPositiveNumber(body.screenshotTimeoutMs, 45000) });
+      }, { timeoutMs: readPositiveNumber(body.screenshotTimeoutMs, 45000) }, { route: '/tabs/:tabId/fetch-page', leaseId: lease?.id });
       artifacts.push(await writeArtifact({ leaseId: trackedTab.leaseId, tabId, kind: 'screenshot', ext: shot.format === 'png' ? 'png' : 'jpg', mimeType: shot.format === 'png' ? 'image/png' : 'image/jpeg', base64: shot.data }));
     }
     return { lease: store.getLease(trackedTab.leaseId), tab: result.tab, artifacts, reusedTab: true };
   });
 
   app.post('/tabs/:tabId/html', async (request, reply) => {
-    const tabId = Number(request.params.tabId);
-    if (!Number.isFinite(tabId)) return reply.code(400).send({ ok: false, error: 'INVALID_TAB_ID' });
+    const tabId = requireTabId(request, reply);
+    if (tabId == null) return reply;
     const body = request.body || {};
     const tracked = store.getTab(tabId);
     const leaseId = body.leaseId || tracked?.leaseId || null;
     if (leaseId) store.touchLease(leaseId, { ttlMs: defaultLeaseTtlMs });
     await humanizeTab(tabId, body, 'before-html');
-    const result = await extension.call('page.html', { tabId }, { timeoutMs: readPositiveNumber(body.timeoutMs, 30000) });
+    const result = await callExtension('page.html', { tabId }, { timeoutMs: readPositiveNumber(body.timeoutMs, 30000) }, { route: '/tabs/:tabId/html', leaseId });
     return writeArtifact({ leaseId, tabId, kind: 'html', ext: 'html', mimeType: 'text/html', data: result.html || '' });
   });
 
   app.post('/tabs/:tabId/screenshot', async (request, reply) => {
-    const tabId = Number(request.params.tabId);
-    if (!Number.isFinite(tabId)) return reply.code(400).send({ ok: false, error: 'INVALID_TAB_ID' });
+    const tabId = requireTabId(request, reply);
+    if (tabId == null) return reply;
     const body = request.body || {};
     const tracked = store.getTab(tabId);
     const leaseId = body.leaseId || tracked?.leaseId || null;
     if (leaseId) store.touchLease(leaseId, { ttlMs: defaultLeaseTtlMs });
     await humanizeTab(tabId, body, 'before-screenshot');
-    const result = await extension.call('screenshot.capture', {
+    const result = await callExtension('screenshot.capture', {
       tabId,
       fullPage: Boolean(body.fullPage),
       format: body.format || 'jpeg',
       quality: readPositiveNumber(body.quality, 80),
-    }, { timeoutMs: readPositiveNumber(body.timeoutMs, 45000) });
+    }, { timeoutMs: readPositiveNumber(body.timeoutMs, 45000) }, { route: '/tabs/:tabId/screenshot', leaseId });
     const ext = result.format === 'png' ? 'png' : 'jpg';
     return writeArtifact({ leaseId, tabId, kind: 'screenshot', ext, mimeType: `image/${ext === 'jpg' ? 'jpeg' : 'png'}`, base64: result.data });
   });
 
   app.delete('/tabs/:tabId', async (request, reply) => {
-    const tabId = Number(request.params.tabId);
-    if (!Number.isFinite(tabId)) return reply.code(400).send({ ok: false, error: 'INVALID_TAB_ID' });
+    const tabId = requireTabId(request, reply);
+    if (tabId == null) return reply;
     const trackedTab = (() => {
       try { return store.getTab(tabId); } catch (_) { return null; }
     })();
-    const actual = await extension.call('tabs.get', { tabId }).catch(() => null);
+    const actual = await callExtension('tabs.get', { tabId }, {}, { route: '/tabs/:tabId', ignoreError: true }).catch(() => null);
     if ((!trackedTab || trackedTab.status === 'closed') && !actual?.tab) return reply.code(404).send({ ok: false, error: 'TAB_NOT_FOUND' });
-    await extension.call('tabs.close', { tabId });
+    await callExtension('tabs.close', { tabId }, {}, { route: '/tabs/:tabId', leaseId: trackedTab?.leaseId });
     if (trackedTab && trackedTab.status !== 'closed') store.closeTab(tabId);
     if (trackedTab?.leaseId) store.touchLease(trackedTab.leaseId, { ttlMs: defaultLeaseTtlMs });
     return { ok: true, closedTab: tabId, leaseId: trackedTab?.leaseId || null, tracked: Boolean(trackedTab && trackedTab.status !== 'closed') };
   });
 
-  app.post('/tabs/:tabId/ui/move', async (request) => runUiAction(Number(request.params.tabId), 'move', request.body || {}));
-  app.post('/tabs/:tabId/ui/click', async (request) => runUiAction(Number(request.params.tabId), 'click', request.body || {}));
-  app.post('/tabs/:tabId/ui/type', async (request) => runUiAction(Number(request.params.tabId), 'type', request.body || {}));
-  app.post('/tabs/:tabId/ui/press', async (request) => runUiAction(Number(request.params.tabId), 'press', request.body || {}));
-  app.post('/tabs/:tabId/ui/scroll', async (request) => runUiAction(Number(request.params.tabId), 'scroll', request.body || {}));
-  app.post('/tabs/:tabId/ui/wait-for', async (request) => runUiAction(Number(request.params.tabId), 'waitFor', request.body || {}));
-  app.post('/tabs/:tabId/ui/upload-file', async (request) => runUiAction(Number(request.params.tabId), 'uploadFile', request.body || {}));
+  async function handleUiRoute(request, reply, action, routePath) {
+    const tabId = requireTabId(request, reply);
+    if (tabId == null) return reply;
+    return runUiAction(tabId, action, request.body || {}, routePath);
+  }
+
+  app.post('/tabs/:tabId/ui/move', (req, reply) => handleUiRoute(req, reply, 'move', '/tabs/:tabId/ui/move'));
+  app.post('/tabs/:tabId/ui/click', (req, reply) => handleUiRoute(req, reply, 'click', '/tabs/:tabId/ui/click'));
+  app.post('/tabs/:tabId/ui/type', (req, reply) => handleUiRoute(req, reply, 'type', '/tabs/:tabId/ui/type'));
+  app.post('/tabs/:tabId/ui/press', (req, reply) => handleUiRoute(req, reply, 'press', '/tabs/:tabId/ui/press'));
+  app.post('/tabs/:tabId/ui/scroll', (req, reply) => handleUiRoute(req, reply, 'scroll', '/tabs/:tabId/ui/scroll'));
+  app.post('/tabs/:tabId/ui/wait-for', (req, reply) => handleUiRoute(req, reply, 'waitFor', '/tabs/:tabId/ui/wait-for'));
+  app.post('/tabs/:tabId/ui/upload-file', (req, reply) => handleUiRoute(req, reply, 'uploadFile', '/tabs/:tabId/ui/upload-file'));
 
   app.post('/jobs/extract', async (request, reply) => {
     const body = request.body || {};
@@ -1006,8 +1162,17 @@ export async function buildBrokerApp(options = {}) {
     const removable = openTabs.filter((tab) => !tab.isPrimary && Number(tab.id) !== Number(keepNewestTabId));
     const excessCount = openTabs.length - maxTabs;
     for (const staleTab of removable.slice(0, excessCount)) {
-      await extension.call('tabs.close', { tabId: staleTab.id }).catch(() => {});
+      await callExtension('tabs.close', { tabId: staleTab.id }, {}, { leaseId: lease.id, ignoreError: true }).catch(() => {});
       store.closeTab(staleTab.id);
+      recordEvent({
+        kind: 'popup_evicted',
+        level: 'info',
+        agentId: lease.agentId,
+        leaseId: lease.id,
+        tabId: staleTab.id,
+        domain: lease.domain || inferDomain(staleTab.url) || null,
+        message: `Closed extra child tab ${staleTab.id} exceeding maxTabs=${maxTabs}`,
+      });
     }
   }
 
@@ -1092,9 +1257,20 @@ export async function buildBrokerApp(options = {}) {
 
       for (const lease of activeLeases) {
         if (isLeaseExpired(lease, nowMs)) {
+          const expiresAtMs = Date.parse(lease.expiresAt || '');
+          const ttlExpired = Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs;
           const closed = await closeLeaseResources(lease, { closeTabs: true, status: 'expired' });
           expiredLeaseIds.push(lease.id);
           closedTabIds.push(...closed);
+          recordEvent({
+            kind: ttlExpired ? 'lease_ttl_expired' : 'lease_idle_expired',
+            level: 'warn',
+            agentId: lease.agentId,
+            leaseId: lease.id,
+            domain: lease.domain || null,
+            durationMs: Math.max(0, nowMs - (Date.parse(lease.lastActiveAt || lease.createdAt || '') || nowMs)),
+            message: `${ttlExpired ? 'TTL' : 'Idle'} reaped lease ${lease.id} (${closed.length} tab(s) closed)`,
+          });
           continue;
         }
         if (actualById) {
@@ -1128,38 +1304,50 @@ export async function buildBrokerApp(options = {}) {
     if (body.humanize === false || policy.level === 'off') return null;
     try {
       if (stage === 'open' || stage === 'navigate' || stage === 'job-open') {
-        await extension.call('humanize.warmup', { tabId, policy }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) });
-        if (stage === 'job-open') await extension.call('humanize.scroll', { tabId, policy }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) });
+        await callExtension('humanize.warmup', { tabId, policy }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) }, { ignoreError: true });
+        if (stage === 'job-open') await callExtension('humanize.scroll', { tabId, policy }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) }, { ignoreError: true });
         return { ok: true, stage, policy };
       }
       if (stage === 'before-html') {
-        await extension.call('humanize.pause', { policy, minMs: policy.actionPauseMinMs, maxMs: policy.actionPauseMaxMs }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) });
+        await callExtension('humanize.pause', { policy, minMs: policy.actionPauseMinMs, maxMs: policy.actionPauseMaxMs }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) }, { ignoreError: true });
         return { ok: true, stage, policy };
       }
       if (stage === 'before-screenshot') {
-        await extension.call('humanize.scroll', { tabId, policy, count: 1 }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) });
-        await extension.call('humanize.pause', { policy, minMs: policy.microRestMinMs, maxMs: policy.microRestMaxMs }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) });
+        await callExtension('humanize.scroll', { tabId, policy, count: 1 }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) }, { ignoreError: true });
+        await callExtension('humanize.pause', { policy, minMs: policy.microRestMinMs, maxMs: policy.microRestMaxMs }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) }, { ignoreError: true });
         return { ok: true, stage, policy };
       }
     } catch (error) {
-      app.log.warn({ error, errorMessage: error?.message, errorCode: error?.code, tabId, stage }, 'humanize action failed');
+      const msg = String(error?.message || error || '');
+      const transient = (msg.includes('Frame with ID') && (msg.includes('was removed') || msg.includes('showing error page')))
+        || msg.includes('Cannot access contents of url')
+        || msg.includes('No tab with');
+      if (transient) {
+        app.log.debug?.({ errorMessage: msg, tabId, stage }, 'humanize skipped on transient/restricted tab state');
+      } else {
+        app.log.warn({ error, errorMessage: msg, errorCode: error?.code, tabId, stage }, 'humanize action failed');
+      }
     }
     return null;
   }
 
-  async function runUiAction(tabId, action, body = {}) {
+  async function runUiAction(tabId, action, body = {}, route = null) {
     const tracked = Number.isFinite(tabId) ? store.getTab(tabId) : null;
     if (tracked?.leaseId) store.touchLease(tracked.leaseId, { ttlMs: defaultLeaseTtlMs });
     const method = `ui.${action}`;
     const actionTimeoutMs = readPositiveNumber(body.timeoutMs, 45000);
     const rpcTimeoutMs = action === 'waitFor' ? actionTimeoutMs + 1500 : actionTimeoutMs;
-    const result = await extension.call(method, { ...body, tabId }, { timeoutMs: rpcTimeoutMs });
+    const result = await callExtension(method, { ...body, tabId }, { timeoutMs: rpcTimeoutMs }, {
+      route: route || `/tabs/:tabId/ui/${action}`,
+      leaseId: tracked?.leaseId,
+      tabId,
+    });
     if (body.pauseAfterMs) {
-      await extension.call('humanize.pause', {
+      await callExtension('humanize.pause', {
         policy: buildHumanizePolicy(body.humanizePolicy || body.humanize || {}),
         minMs: body.pauseAfterMs,
         maxMs: body.pauseAfterMs,
-      }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) });
+      }, { timeoutMs: readPositiveNumber(body.humanizeTimeoutMs, 60000) }, { ignoreError: true });
     }
     return result;
   }

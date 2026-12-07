@@ -30,8 +30,12 @@ function withTabLock(tabId, fn) {
 
 function withForegroundTab(tabId, fn, { forceActive = false } = {}) {
   const targetTabId = Number(tabId);
+  const enqueuedAt = Date.now();
   const run = foregroundQueue.catch(() => {}).then(async () => {
+    const queueWaitMs = Date.now() - enqueuedAt;
+    let activateWaitMs = 0;
     if (Number.isFinite(targetTabId)) {
+      const activateStart = Date.now();
       const current = await chrome.tabs.get(targetTabId).catch(() => null);
       const switched = Boolean(current && (!current.active || forceActive));
       if (switched) {
@@ -62,8 +66,9 @@ function withForegroundTab(tabId, fn, { forceActive = false } = {}) {
           returnByValue: true,
         }).catch(() => {});
       }
+      activateWaitMs = Date.now() - activateStart;
     }
-    return fn();
+    return fn({ queueWaitMs, activateWaitMs });
   });
   foregroundQueue = run.catch(() => {});
   return run;
@@ -95,7 +100,15 @@ function connect() {
         const result = await dispatch(request.method, request.params || {});
         send({ jsonrpc: '2.0', id: request.id, result });
       } catch (error) {
-        send({ jsonrpc: '2.0', id: request?.id, error: { code: -32000, message: error?.message || String(error) } });
+        send({
+          jsonrpc: '2.0',
+          id: request?.id,
+          error: {
+            code: error?.code ?? -32000,
+            message: error?.message || String(error),
+            ...(error?.details ? { data: error.details } : {}),
+          },
+        });
       }
     };
     socket.onclose = () => {
@@ -624,7 +637,8 @@ async function pageHtml(params) {
 
 async function screenshotCapture(params) {
   const tabId = Number(params.tabId);
-  return withForegroundTab(tabId, async () => {
+  return withForegroundTab(tabId, async (fgTiming) => {
+    const startedAt = Date.now();
     await sendCdp(tabId, 'Page.enable', {}).catch(() => {});
     const format = params.format === 'png' ? 'png' : 'jpeg';
     const result = await sendCdp(tabId, 'Page.captureScreenshot', {
@@ -632,43 +646,78 @@ async function screenshotCapture(params) {
       quality: format === 'jpeg' ? Number(params.quality || 80) : undefined,
       captureBeyondViewport: Boolean(params.fullPage),
     });
-    return { data: result.data, format };
+    return {
+      data: result.data,
+      format,
+      timing: { ...fgTiming, actionMs: Date.now() - startedAt },
+    };
   });
 }
 
+function isRestrictedOrErrorTabUrl(url) {
+  const raw = String(url || '');
+  return !raw || raw === 'about:blank' || raw.startsWith('chrome://') || raw.startsWith('chrome-error://') || raw.startsWith('devtools://') || raw.startsWith('chrome-extension://');
+}
+
+function isTransientFrameError(error) {
+  const msg = String(error?.message || error || '');
+  return (
+    msg.includes('Frame with ID') && (msg.includes('was removed') || msg.includes('showing error page'))
+  ) || msg.includes('Cannot find context with specified id') || msg.includes('Inspected target navigated or closed') || msg.includes('Cannot access contents of url');
+}
 
 async function humanizeWarmup(params) {
   const tabId = Number(params.tabId);
   const policy = normalizeHumanizePolicy(params.policy || {});
   if (policy.level === 'off') return { ok: true, skipped: true, reason: 'humanize off' };
-
-  const vp = await viewportInfo(tabId);
-  const targetA = { x: randomInt(80, Math.floor(vp.width * 0.8)), y: randomInt(80, Math.floor(vp.height * 0.8)) };
-  const targetB = { x: randomInt(80, Math.floor(vp.width * 0.8)), y: randomInt(80, Math.floor(vp.height * 0.8)) };
-  await ghostMove(tabId, targetA, policy);
-  await humanSleep(90, 220, policy);
-  await ghostMove(tabId, targetB, policy);
-  await humanSleep(120, 300, policy);
-  await dispatchWheel(tabId, randomInt(120, 320));
-  await humanSleep(120, 260, policy);
-  await dispatchWheel(tabId, -randomInt(80, 220));
-  return { ok: true, action: 'warmup', level: policy.level };
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || isRestrictedOrErrorTabUrl(tab.url)) {
+    return { ok: true, skipped: true, reason: 'restricted-or-missing-tab' };
+  }
+  try {
+    const vp = await viewportInfo(tabId);
+    const targetA = { x: randomInt(80, Math.floor(vp.width * 0.8)), y: randomInt(80, Math.floor(vp.height * 0.8)) };
+    const targetB = { x: randomInt(80, Math.floor(vp.width * 0.8)), y: randomInt(80, Math.floor(vp.height * 0.8)) };
+    await ghostMove(tabId, targetA, policy);
+    await humanSleep(90, 220, policy);
+    await ghostMove(tabId, targetB, policy);
+    await humanSleep(120, 300, policy);
+    await dispatchWheel(tabId, randomInt(120, 320));
+    await humanSleep(120, 260, policy);
+    await dispatchWheel(tabId, -randomInt(80, 220));
+    return { ok: true, action: 'warmup', level: policy.level };
+  } catch (error) {
+    if (isTransientFrameError(error) || isMissingTabError(error)) {
+      return { ok: true, skipped: true, reason: 'transient-frame-transition' };
+    }
+    throw error;
+  }
 }
 
 async function humanizeScroll(params) {
   const tabId = Number(params.tabId);
   const policy = normalizeHumanizePolicy(params.policy || {});
   if (policy.level === 'off') return { ok: true, skipped: true, reason: 'humanize off' };
-
-  const direction = params.direction === 'up' ? -1 : 1;
-  const count = Math.max(1, Math.min(12, Number(params.count || randomInt(policy.scrollCountMin, policy.scrollCountMax))));
-  for (let i = 0; i < count; i += 1) {
-    const delta = direction * randomInt(policy.scrollDeltaMin, policy.scrollDeltaMax);
-    await dispatchWheel(tabId, delta);
-    await humanSleep(policy.scrollPauseMinMs, policy.scrollPauseMaxMs, policy);
-    if (Math.random() < policy.microRestProbability) await humanSleep(policy.microRestMinMs, policy.microRestMaxMs, policy);
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || isRestrictedOrErrorTabUrl(tab.url)) {
+    return { ok: true, skipped: true, reason: 'restricted-or-missing-tab' };
   }
-  return { ok: true, action: 'scroll', count, level: policy.level };
+  try {
+    const direction = params.direction === 'up' ? -1 : 1;
+    const count = Math.max(1, Math.min(12, Number(params.count || randomInt(policy.scrollCountMin, policy.scrollCountMax))));
+    for (let i = 0; i < count; i += 1) {
+      const delta = direction * randomInt(policy.scrollDeltaMin, policy.scrollDeltaMax);
+      await dispatchWheel(tabId, delta);
+      await humanSleep(policy.scrollPauseMinMs, policy.scrollPauseMaxMs, policy);
+      if (Math.random() < policy.microRestProbability) await humanSleep(policy.microRestMinMs, policy.microRestMaxMs, policy);
+    }
+    return { ok: true, action: 'scroll', count, level: policy.level };
+  } catch (error) {
+    if (isTransientFrameError(error) || isMissingTabError(error)) {
+      return { ok: true, skipped: true, reason: 'transient-frame-transition' };
+    }
+    throw error;
+  }
 }
 
 async function humanizePause(params) {
@@ -682,16 +731,26 @@ async function humanizePause(params) {
 
 async function uiMove(params) {
   const tabId = Number(params.tabId);
-  return withForegroundTab(tabId, async () => {
+  return withForegroundTab(tabId, async (fgTiming) => {
+    const t0 = Date.now();
     const point = await resolveUiPoint(tabId, params);
+    const resolveMs = Date.now() - t0;
+    const t1 = Date.now();
     await realMouseMove(tabId, point, Number(params.durationMs || 280));
-    return { ok: true, action: 'move', point };
+    return {
+      ok: true,
+      action: 'move',
+      point,
+      timing: { ...fgTiming, resolveMs, actionMs: Date.now() - t1 },
+    };
   });
 }
 
-async function performUiClick(tabId, params) {
+async function performUiClick(tabId, params, fgTiming = {}) {
   const startedAt = Date.now();
   const point = await resolveUiPoint(tabId, params);
+  const resolveMs = Date.now() - startedAt;
+  const actionStart = Date.now();
   await realMouseMove(tabId, point, Number(params.moveDurationMs || params.durationMs || 320));
   const button = normalizeMouseButton(params.button);
   const clickCount = Math.max(1, Math.min(3, Number(params.clickCount || 1)));
@@ -712,36 +771,51 @@ async function performUiClick(tabId, params) {
   });
   await sleep(120);
   const openedTabs = await collectRecentChildTabs(tabId, startedAt);
-  return { ok: true, action: 'click', point, button, clickCount, ...(openedTabs.length ? { openedTabs } : {}) };
+  return {
+    ok: true,
+    action: 'click',
+    point,
+    button,
+    clickCount,
+    ...(openedTabs.length ? { openedTabs } : {}),
+    timing: { ...fgTiming, resolveMs, actionMs: Date.now() - actionStart },
+  };
 }
 
 async function uiClick(params) {
   const tabId = Number(params.tabId);
-  return withForegroundTab(tabId, () => performUiClick(tabId, params));
+  return withForegroundTab(tabId, (fgTiming) => performUiClick(tabId, params, fgTiming));
 }
 
 async function uiType(params) {
   const tabId = Number(params.tabId);
   const text = String(params.text ?? '');
   if (!text && params.text !== '') throw new Error('text is required');
-  return withForegroundTab(tabId, async () => {
+  return withForegroundTab(tabId, async (fgTiming) => {
+    const startedAt = Date.now();
     if (params.selector || params.textSelector || params.targetText || isFinitePoint(params)) {
-      await performUiClick(tabId, { ...params, clickCount: 1 });
+      await performUiClick(tabId, { ...params, clickCount: 1 }, fgTiming);
     }
+    const typeStart = Date.now();
     const minDelayMs = Math.max(0, Number(params.minDelayMs ?? 35));
     const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs ?? 140));
     for (const char of text) {
       await sendCdp(tabId, 'Input.insertText', { text: char });
       if (maxDelayMs > 0) await sleep(randomInt(minDelayMs, maxDelayMs));
     }
-    return { ok: true, action: 'type', length: text.length };
+    return {
+      ok: true,
+      action: 'type',
+      length: text.length,
+      timing: { ...fgTiming, totalMs: Date.now() - startedAt, typeMs: Date.now() - typeStart },
+    };
   });
 }
 
 async function uiPress(params) {
   const tabId = Number(params.tabId);
   const keyInfo = keyDescriptor(params.key);
-  return withForegroundTab(tabId, async () => {
+  return withForegroundTab(tabId, async (fgTiming) => {
     const startedAt = Date.now();
     await sendCdp(tabId, 'Input.dispatchKeyEvent', {
       type: 'keyDown',
@@ -762,13 +836,20 @@ async function uiPress(params) {
     });
     await sleep(80);
     const openedTabs = await collectRecentChildTabs(tabId, startedAt);
-    return { ok: true, action: 'press', key: keyInfo.key, ...(openedTabs.length ? { openedTabs } : {}) };
+    return {
+      ok: true,
+      action: 'press',
+      key: keyInfo.key,
+      ...(openedTabs.length ? { openedTabs } : {}),
+      timing: { ...fgTiming, actionMs: Date.now() - startedAt },
+    };
   });
 }
 
 async function uiScroll(params) {
   const tabId = Number(params.tabId);
-  return withForegroundTab(tabId, async () => {
+  return withForegroundTab(tabId, async (fgTiming) => {
+    const startedAt = Date.now();
     const vp = await viewportInfo(tabId);
     const fallback = ensureStartPoint(tabId, vp);
     const point = isFinitePoint(params) ? sanitizePoint(params.x, params.y) : fallback;
@@ -786,7 +867,14 @@ async function uiScroll(params) {
       });
       await sleep(Math.max(20, Math.min(1500, Number(params.pauseMs || randomInt(220, 680)))));
     }
-    return { ok: true, action: 'scroll', point, deltaY, count };
+    return {
+      ok: true,
+      action: 'scroll',
+      point,
+      deltaY,
+      count,
+      timing: { ...fgTiming, actionMs: Date.now() - startedAt },
+    };
   });
 }
 
@@ -1009,7 +1097,12 @@ async function resolveUiPoint(tabId, params) {
       target = await resolveUiTarget(tabId, params);
     }
   }
-  if (!target?.found) throw new Error(target?.error || 'UI target not found');
+  if (!target?.found) {
+    const err = new Error(target?.error || 'UI target not found');
+    err.code = 'UI_TARGET_NOT_FOUND';
+    err.details = target?.diagnostics || null;
+    throw err;
+  }
   return sanitizePoint(target.x, target.y);
 }
 
@@ -1022,60 +1115,133 @@ async function resolveUiTarget(tabId, params = {}) {
       const selector = ${JSON.stringify(selector)};
       const wantedText = ${JSON.stringify(text)};
       const visible = (el) => {
-        if (!el) return false;
-        const style = window.getComputedStyle(el);
+        if (!el || !el.isConnected) return false;
+        const win = el.ownerDocument?.defaultView || window;
+        const style = win.getComputedStyle(el);
         const rect = el.getBoundingClientRect();
         return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
       };
-      let element = null;
+      const contexts = [];
+      let shadowHostCount = 0;
+      let iframeCount = 0;
+      const seenRoots = new Set();
+      const collectRoots = (root, hostFrameChain = []) => {
+        if (!root || seenRoots.has(root)) return;
+        seenRoots.add(root);
+        contexts.push({ root, hostFrameChain });
+        let allEls = [];
+        try { allEls = Array.from(root.querySelectorAll('*')); } catch (_) {}
+        for (const el of allEls) {
+          if (el.shadowRoot) {
+            shadowHostCount += 1;
+            collectRoots(el.shadowRoot, hostFrameChain);
+          }
+          if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+            iframeCount += 1;
+            try {
+              const childDoc = el.contentDocument;
+              if (childDoc && visible(el)) {
+                collectRoots(childDoc, [...hostFrameChain, el]);
+              }
+            } catch (_) {}
+          }
+        }
+      };
+      collectRoots(document, []);
+
+      const queryAcross = (sel) => {
+        const out = [];
+        for (const ctx of contexts) {
+          let found = [];
+          try { found = Array.from(ctx.root.querySelectorAll(sel)); } catch (_) {}
+          for (const el of found) {
+            if (visible(el)) out.push({ el, hostFrameChain: ctx.hostFrameChain });
+          }
+        }
+        return out;
+      };
+
+      const labelOf = (el) => (
+        el.innerText || el.value || el.getAttribute?.('aria-label') || el.getAttribute?.('title') || el.getAttribute?.('placeholder') || ''
+      ).trim();
+
+      let match = null;
       const needle = wantedText ? String(wantedText).trim().toLowerCase() : null;
       if (selector) {
         // When both selector and targetText are given, match the text within the
         // selector's candidate set (first exact match, then substring). This lets
         // callers address a specific chip inside a list without nth() selectors.
-        const candidates = Array.from(document.querySelectorAll(selector)).filter(visible);
+        const candidates = queryAcross(selector);
         if (candidates.length) {
           if (needle) {
-            element = candidates.find((c) => (c.innerText || '').trim().toLowerCase() === needle)
-              || candidates.find((c) => (c.innerText || '').toLowerCase().includes(needle))
+            match = candidates.find((c) => labelOf(c.el).toLowerCase() === needle)
+              || candidates.find((c) => labelOf(c.el).toLowerCase().includes(needle))
               || null;
           } else {
-            element = candidates[0];
+            match = candidates[0];
           }
         }
       }
-      if (!element && needle) {
-        const matchesText = (candidate) => {
-          const textValue = (candidate.innerText || candidate.value || candidate.getAttribute('aria-label') || candidate.getAttribute('title') || '').trim().toLowerCase();
-          return textValue && textValue.includes(needle) && visible(candidate);
+      if (!match && needle) {
+        const matchesText = (entry) => {
+          const textValue = labelOf(entry.el).toLowerCase();
+          return Boolean(textValue && textValue.includes(needle));
         };
-        const exactText = (candidate) => {
-          const textValue = (candidate.innerText || candidate.value || candidate.getAttribute('aria-label') || candidate.getAttribute('title') || '').trim().toLowerCase();
-          return textValue === needle;
-        };
-        const interactive = Array.from(document.querySelectorAll('button,a,input,textarea,select,label,[role="button"],[contenteditable="true"],[tabindex]'));
-        const readable = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,div,main,section,article'));
+        const exactText = (entry) => labelOf(entry.el).toLowerCase() === needle;
+        const interactive = queryAcross('button,a,input,textarea,select,label,[role="button"],[contenteditable="true"],[tabindex]');
+        const readable = queryAcross('h1,h2,h3,h4,h5,h6,p,span,div,main,section,article');
         const pool = [...interactive, ...readable].filter(matchesText);
         // Prefer exact text and the smallest matching element so a click lands on
         // the leaf control instead of a wrapper container that merely contains it.
-        element = pool.find(exactText)
+        match = pool.find(exactText)
           || pool.sort((a, b) => {
-            const ra = a.getBoundingClientRect();
-            const rb = b.getBoundingClientRect();
+            const ra = a.el.getBoundingClientRect();
+            const rb = b.el.getBoundingClientRect();
             return (ra.width * ra.height) - (rb.width * rb.height);
           })[0]
           || null;
       }
-      if (!element || !visible(element)) return { found: false };
-      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
-      const rect = element.getBoundingClientRect();
+      if (!match || !visible(match.el)) {
+        const interactiveSample = queryAcross('button,a,input,textarea,select,[role="button"]')
+          .slice(0, 10)
+          .map(({ el }) => ({
+            tag: el.tagName,
+            id: el.id || null,
+            text: labelOf(el).slice(0, 80),
+          }));
+        return {
+          found: false,
+          diagnostics: {
+            url: location.href,
+            title: document.title || '',
+            iframeCount,
+            shadowHostCount,
+            sampleControls: interactiveSample,
+          },
+        };
+      }
+      for (const frameEl of match.hostFrameChain) {
+        try { frameEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' }); } catch (_) {}
+      }
+      match.el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
+      let offsetX = 0;
+      let offsetY = 0;
+      for (const frameEl of match.hostFrameChain) {
+        const fr = frameEl.getBoundingClientRect();
+        const win = frameEl.ownerDocument?.defaultView || window;
+        const cs = win.getComputedStyle(frameEl);
+        offsetX += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+        offsetY += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+      }
+      const rect = match.el.getBoundingClientRect();
       return {
         found: true,
-        x: Math.round(rect.left + rect.width / 2),
-        y: Math.round(rect.top + rect.height / 2),
-        tagName: element.tagName,
+        x: Math.round(offsetX + rect.left + rect.width / 2),
+        y: Math.round(offsetY + rect.top + rect.height / 2),
+        tagName: match.el.tagName,
         selector,
-        text: (element.innerText || element.value || element.getAttribute('aria-label') || '').trim().slice(0, 160),
+        inIframe: match.hostFrameChain.length > 0,
+        text: labelOf(match.el).slice(0, 160),
       };
     })()`,
     returnByValue: true,
@@ -1204,7 +1370,7 @@ async function attachDebugger(tabId) {
   }
 }
 
-async function sendCdp(tabId, method, params = {}) {
+async function sendCdp(tabId, method, params = {}, attempt = 0) {
   const id = Number(tabId);
   await attachDebugger(id);
   try {
@@ -1215,6 +1381,10 @@ async function sendCdp(tabId, method, params = {}) {
       attachedTabs.delete(id);
       await attachDebugger(id);
       return chrome.debugger.sendCommand({ tabId: id }, method, params);
+    }
+    if (attempt === 0 && isTransientFrameError(error)) {
+      await sleep(120);
+      return sendCdp(id, method, params, 1);
     }
     throw error;
   }
