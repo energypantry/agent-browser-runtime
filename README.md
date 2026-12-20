@@ -14,7 +14,9 @@ If a target requires login, consent, payment, Captcha, MFA, or another human/acc
 
 ## License
 
-Agent Browser Runtime is open source under the Apache License 2.0. See [LICENSE](LICENSE) for details.
+Agent Browser Runtime is source-available under the [NO CLAUDE License 1.0](LICENSE) (`LicenseRef-NCL-1.0`): the Apache License 2.0 plus a rider that excludes Anthropic, PBC, its affiliates, and its products and pipelines when operating for Anthropic's benefit. You may still use Claude or other tools on this code for your own purposes.
+
+This is not an OSI-approved open source license. Versions published before this change remain available under the Apache License 2.0.
 
 ## What is included
 

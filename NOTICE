@@ -1,2 +1,14 @@
 Required Notice: Copyright (c) 2026 Agent Browser Runtime contributors.
 
+This Work is licensed under the NO CLAUDE License 1.0
+(SPDX-License-Identifier: LicenseRef-NCL-1.0). The full terms are in the
+LICENSE file: Part A, the NO CLAUDE Rider, followed by Part B, the
+Apache License, Version 2.0, reproduced without modification. Part A
+contains conditions that are not part of the Apache License, 2.0.
+
+Versions up to and including commit 400d597ffe2122f44f16e9161c3215514108ecc1
+were released under the Apache License, 2.0 and remain available under it.
+That includes contributions received under the Apache License, 2.0.
+
+This NOTICE file is informational, as stated in Section 4(d) of the
+Apache License, 2.0. It does not modify the license.
